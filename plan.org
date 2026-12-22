@@ -1,0 +1,600 @@
+#+TITLE: Plan: SBOMs for C/C++ from compiler header traces in Guix builds
+#+DATE: 2026-11-21
+#+STARTUP: showall
+
+Updated 2026-12-08: the project moved from Nix + OCaml to Guix + Guile Scheme. The notes
+in the archive were written for Nix; read =/nix/store= as =/gnu/store= there.
+
+Updated 2026-12-10: step 0 is half done and has been rewritten around what the first
+experiments showed. Two tracing methods: collect Automake's own =.deps= files first,
+then "compilation database, then replay" for the other build systems.
+* human
+** trace a simple cpp package
+*** DONE understand variants
+*** DONE understand how to trace with env variables
+#+begin_src scheme
+(define-public minizip-ng-compat
+  (package/inherit minizip-ng
+    (name "minizip-ng-compat")
+    (arguments
+     (substitute-keyword-arguments arguments
+       ((#:configure-flags flags)
+        #~(delete "-DMZ_COMPAT=OFF" #$flags))))))
+#+end_src
+Just trying to understand how to append to flags already existing
+*** tackle parallel processing
+*** DONE learn how to add output
+** sbom from it
+*** understand how it plugs in, do we need much from the guix ecosystem?
+where is the include stuff stored, how do we access it?
+** recursively trace cpp package
+** build an anylinux wheel for a py package with heavy cpp with sbom inside
+** compare against available tools
+** rust if time
+* The project in one paragraph
+
+For a C or C++ package built with Guix, ask the compiler which header files it read
+during the real build. Each header's path under =/gnu/store= identifies the Guix package
+it came from, and Guix records that package's version, source URL, hash and patches.
+A small Guile Scheme program turns this into an SBOM. The result is compared with the
+lists Guix already provides.
+
+Full design notes (written for Nix): [[file:archive/notes/cpp-header-trace-sbom-notes.md][archive/notes/cpp-header-trace-sbom-notes.md]]
+
+* Decisions already taken
+
+- Headers only for the first version. No linker report.
+- Over-reporting is acceptable. Conservative is fine.
+- Code copied into a project's source tree is out of scope.
+- eBPF is out of scope. Use the compiler's own reports.
+- Analysis program in Guile Scheme (was OCaml until 2026-12-06).
+- Target ecosystem is Guix (was Nix until 2026-12-06).
+- Overlap with existing tools is acceptable.
+- The traced build is the reference artifact. It does not have to match the untraced
+  package; "reproducible" means the traced build reproduces itself (2026-12-09).
+- The SBOM is self-contained: file-level detail inside the one document, even if it
+  gets huge (2026-12-09).
+- The trace goes in an output of its own, not in =out=, so its store paths do not
+  become run-time references of the program (2026-12-09).
+
+* Step 0: the one experiment everything depends on
+
+Status 2026-12-10: the compiler's report can be switched on, on =hello= instead of zlib.
+Getting it out of the build as files is still open. Code is in
+=~/packages/cedb/packages/variants.scm=.
+
+** DONE Switch on the compiler's header report in a Guix build
+CLOSED: [2026-12-10]
+
+=hello-trace=: a variant of =hello= that passes =CC=gcc -H= to make. About 500 header
+lines in the build log. The store paths come from three store items: glibc, the kernel
+headers and GCC's own header directory, as predicted.
+
+** TODO Get the report out of the build as files in an output
+
+=coreutils-trace= declares and creates an output called =trace-headers=, but nothing
+writes a trace into it yet. =hello-trace= has a trace, but only in the build log.
+
+Plan (2026-12-10): for Automake packages, copy the =.deps= files the build already
+writes into that output. See method A below.
+
+** TODO First comparison on =hello=: store items in the trace vs =guix gc --references=
+
+** What the first experiments showed (2026-12-09 and 2026-12-10)
+
+- GCC ignores =SUNPRO_DEPENDENCIES= and =DEPENDENCIES_OUTPUT= when the command line
+  already has =-MD -MF=. Automake, CMake and Meson all pass those, so the environment
+  variables only work on very simple builds.
+- Only the last =-MF= on a command line takes effect. Adding one takes away the file
+  the build system asked for.
+- =-MMD= leaves out every header under =/gnu/store=, because Guix's store headers count
+  as system headers. Dependency files from a build that uses =-MMD= are useless here.
+- =-H= does not clash with any of the above, but it prints to the build log.
+- With one trace file for the whole build, a parallel build changes the order of
+  entries and can mix two entries together. One file per compile step avoids both.
+- A trace placed in =out= would make every package named in it a run-time reference.
+- A new output listed first receives the licence files; list it last.
+- Automake already makes the real compile write one dependency file per object, in
+  =.deps= directories (=-MD -MP -MF=). For =hello= 2.12.3: 126 files for 83 compiles;
+  the extra ones are placeholders for sources that were never compiled.
+- Bear does not record commands word for word. It drops the =-M= options, turns the
+  include-path environment variables into =-I= and =-isystem= options (a C++ directory
+  ends up on C compiles), and reorders. It may also merge or skip entries.
+- Under =guix shell= headers are found through the profile (a directory of symlinks),
+  so paths have to be resolved before they name a package. In a real package build each
+  input's own store path appears.
+
+** Two methods
+
+In Guix: 4765 packages use the GNU build system, 1980 CMake, 780 Meson.
+
+*** Method A: collect what the build already wrote (Automake)
+
+Copy the =.deps= files into the trace output in a phase after =build=, keep them as
+they are, and parse them outside the build. Written by the real compile commands, so
+nothing is replayed and no tool is added. Only exists for Automake packages that keep
+dependency tracking on.
+
+*** Method B: compilation database, then replay (any build system)
+
+Record every compile command of the build (a =compile_commands.json=), then in a phase
+after =build= run the same compiler again for each entry, only to list the files it
+reads, one result file per entry. The real compile commands are not changed.
+
+| Build system    | Database                          |
+|-----------------+-----------------------------------|
+| CMake           | one configure option              |
+| Meson           | always written                    |
+| GNU (Autotools) | needs Bear (packaged in Guix)     |
+
+** Order of work
+
+*** TODO A on =hello=: =.deps= files into the trace output
+This closes "get the report out of the build".
+*** TODO Parse the collected files into a set of headers and a set of store items
+Run on the output, outside the build. Compare with the =-H= trace of =hello-trace=.
+Approach as of 2026-12-21: read the whole file, replace backslash-newline with a space,
+take the first line only (the real rule; the =-MP= phony rules after it only repeat the
+headers), split at the first colon, then split the right side at spaces. A file that
+only holds =# dummy= has no colon: skip it.
+**** TODO Later: libtool's =.Plo= files (needed for =curl=)
+Libtool builds write =.Plo= instead of =.Po=, and the left of the colon may hold
+several targets separated by spaces (not verified). Check real files from =curl=
+before extending the parser: collect =.Plo= too, and split the key if needed.
+*** TODO A on =coreutils= as the first large package
+*** TODO A on =curl=: first package with real library inputs
+Chosen 2026-12-10. Inputs in the current Guix: gnutls, libidn, libpsl, mit-krb5, nghttp2,
+zlib. Questions: which inputs show up in the trace and which never do; does a library
+leave the trace when its feature is switched off at configure time. Built with libtool,
+so check what =.deps= holds (=.Plo= files, =.libs= directories) before trusting the copy
+phase. Disable the tests, they are long.
+*** TODO A on the Guix daemon (the =guix= package): first C++, and the tool tracing itself
+Chosen 2026-12-10 (Guile was considered and dropped for this). Only the daemon is C++
+built by Automake; the rest of the package is Scheme and is outside the trace, say so in
+the report. C/C++ inputs to expect: sqlite, libgcrypt, zlib, bzip2. The package has many
+other inputs (Guile libraries, bootstrap binaries) that should never appear in the trace,
+which makes it a good case for trace vs declared inputs.
+*** TODO B on a small CMake package: get the database, write the replay phase
+Candidates to look at: cjson, json-c, yajl, brotli. All the work goes into the replay.
+
+Game plan added 2026-12-18. Steps 0 to 4 happen outside any Guix build, in a REPL
+against files left by step 0. Each step has one new thing and a test for "done".
+**** TODO 0. By hand: one database, one replay (no programming)
+Smallest candidate (cjson). In a development shell: unpack, configure with the CMake
+option that exports compile commands, read =compile_commands.json=. Replay one entry in
+a terminal: same directory, same command, changed so it only lists dependencies.
+Done when every field of one entry and one replay result can be explained.
+Under =guix shell= the header paths go through the profile; fine here, this step is
+only to see the shapes.
+**** TODO 1. Read the database in Guile
+Parse the JSON into a list of entries (guile-json).
+Done when the number of entries and each source file can be printed.
+**** TODO 2. Transform one command (pure function)
+From a recorded entry to the replay command: take out the output and the build's own
+dependency options, put in ours with our own result path. The heart of method B.
+Check first whether the database stores a command as one string or as a list of
+arguments (the format allows both); one string needs shell-style splitting.
+Done when hand-written examples give the expected command, without running anything.
+**** TODO 3. Run all the replays
+Each in its recorded directory, one result file per entry.
+Done when there are as many result files as entries and none is empty.
+**** TODO 4. Parse the results into headers, then store items
+Makefile dependency format (target, colon, paths, line continuations). Same format as
+Automake's =.deps= files, so this parser is shared with method A.
+Done when cjson gives a short list of store items.
+**** TODO 5. Move it into a Guix build: traced variant of the same package
+Three parts: the configure flag for the database, an extra output for the trace (listed
+last, never =out=), one phase after =build= that runs the code. New question here: how
+the code and guile-json reach the sandbox (=#:imported-modules=, =#:modules=,
+=with-extensions=).
+Done when the trace output holds the per-entry files, with real per-package store paths.
+**** TODO 6. Validate on that package
+Compare with =-H= on the same package, or with the dependency files CMake's generated
+build wrote during the real compile (method A's idea on CMake, closest to ground truth).
+Done when the sets match or each difference is explained. The twice-built and
+1-core-vs-many check is the last item of this list.
+**** TODO 7. A procedure from any CMake package to its traced variant
+Then the Meson and Bear items below.
+*** TODO B on a Meson package, to check the replay needs no change
+*** TODO B with Bear on =hello=; the replay has to match the files from method A
+If Bear's rewriting of commands makes them differ, write a small recorder that keeps
+the command word for word.
+*** TODO Cross-check the replay against =clang-scan-deps=
+It replays with Clang's preprocessor, so the compiler's own headers will differ.
+*** TODO Build the same traced package twice, and at 1 core and many cores; compare the traces
+
+If the remaining half does not work after a few days, fall back to the GitLab pipeline
+project: [[file:archive/notes/project-proposal.md][archive/notes/project-proposal.md]]
+
+* Level 1: minimum, enough to hand in
+
+** TODO Trace one package's own build and collect the header list
+** TODO Map each header to its Guix package (store path to package definition)
+** TODO Look up version, source URL, hash and patches for each package
+** TODO Write the result as a list, then as an SBOM
+** TODO Run on 10 to 20 Guix packages
+** TODO One comparison table: header trace vs Guix run-time references vs Guix full build closure vs declared inputs
+
+The last column is the trivial baseline. If it gives nearly the same list as the header
+trace, say so, and present the tool's value as source resolution and verification.
+
+* Level 2: good version
+
+** TODO Removal test on a sample (remove a dependency marked unused, check the build still succeeds)
+** TODO Vulnerability scan on each list, compare the findings
+
+* Level 3: stretch, only if all goes well
+
+** TODO Follow dependencies across packages using each package's own traced build
+** TODO Add the linker report (static vs dynamic)
+** TODO Run build-observer on the same C programs and compare
+
+* Reading for step 0 and level 1
+
+Read 1 to 3, then try step 0. Come back to the rest when stuck.
+Section names are from memory and may differ slightly.
+
+1. [[https://guix.gnu.org/cookbook/en/html_node/Packaging-Tutorial.html][Guix Cookbook, Packaging Tutorial]], then the [[https://guix.gnu.org/manual/en/html_node/][Guix manual]]: "Defining Packages",
+   "package Reference" and "Defining Package Variants" (how to build a modified copy of an
+   existing package).
+2. Guix manual: "Build Systems" (the GNU build system), "Build Phases" and "Build
+   Utilities". Also "Search Paths": Guix has no compiler wrapper like nixpkgs, the
+   compiler finds headers through environment variables.
+3. Guix manual: "The Store", "Derivations" and "G-Expressions".
+4. Guix manual: "Invoking guix gc" (references, requisites, referrers), "Invoking guix
+   graph", "Invoking guix size", and the options of "Invoking guix build" for keeping a
+   failed build tree and finding build logs.
+5. [[https://nixos.org/guides/nix-pills/][Nix Pills]], chapter 9 ("Automatic Runtime Dependencies"). Written for Nix, but Guix
+   finds run-time dependencies the same way, and it explains why static and header-only
+   libraries are missed. Still the most important reading. Paper 28 (Dolstra's thesis) has
+   the full version.
+6. GCC manual: [[https://gcc.gnu.org/onlinedocs/gcc/Preprocessor-Options.html][preprocessor options]], only the =-M= family, and
+   [[https://gcc.gnu.org/onlinedocs/gcc/Environment-Variables.html][environment variables affecting GCC]].
+7. Clang documentation: [[https://clang.llvm.org/docs/JSONCompilationDatabase.html][JSON Compilation Database Format Specification]]. One page.
+   Note the two spellings of the command (=arguments= and =command=).
+8. Bear: its manual page, for the two ways it intercepts and what each cannot see.
+   =clang-scan-deps= as an existing tool that replays a compilation database.
+9. In the Guix source: =ld-wrapper.in= and =make-ld-wrapper= in =gnu/packages/base.scm=
+   (how Guix already wraps a toolchain program), and the =build= phase in
+   =guix/build/gnu-build-system.scm=.
+
+* Papers (in [[file:papers/][papers/]])
+
+1. [[file:papers/1-bielk2025-build-observer-cpp-sboms-slides.pdf][Bielk 2025, build-observer slides]]. The same idea on Debian and RPM. 20 minutes.
+2. [[file:papers/2-dolstra2004-original-nix-paper.pdf][Dolstra 2004, the original Nix paper]]. Why a store path identifies a package.
+3. [[file:papers/3-srinivasan2025-bomfather-build-tracing_2503.02097.pdf][Srinivasan 2025, Bomfather]]. Build tracing with eBPF. Short.
+4. [[file:papers/4-tang2022-ccscanner-cpp-dependencies_2209.02575.pdf][Tang 2022, CCScanner]]. How C/C++ projects get their dependencies, and why it is hard.
+5. [[file:papers/5-balliu2023-sbom-accuracy-java-study-design_2303.11102.pdf][Balliu 2023, SBOMs for Java]]. A model for how to compare tools and report results.
+6. [[file:papers/6-seshadri2024-omnibor-file-level-build-inputs_2402.08980.pdf][Seshadri 2024, OmniBOR]]. Recording the exact input files of each build output.
+
+** Added 2026-11-26: ML toolchains as targets (llama.cpp, maybe libtorch)
+
+Notes are from abstracts and a quick skim, not a full read.
+
+*** Threats to ML toolchains
+
+7. [[file:papers/7-xiao2017-security-risks-deep-learning-implementations_1711.11008.pdf][Xiao 2017, Security Risks in Deep Learning Implementations]]. Vulnerabilities in Caffe,
+   TensorFlow and Torch, many of them in their native dependencies. 5 pages. Read first.
+8. [[file:papers/8-liu2025-bugs-in-llm-inference-engines_2506.09713.pdf][Liu 2025, A First Look at Bugs in LLM Inference Engines]]. Bug study of five engines
+   including llama.cpp.
+9. [[file:papers/9-wang2025-llm-supply-chain-vulnerabilities-in-the-wild_2502.12497.pdf][Wang 2025, LLM Supply Chain Vulnerabilities in the Wild]]. Where reported
+   vulnerabilities sit in the LLM stack and what causes them.
+10. [[file:papers/10-huang2024-llm-supply-chain-composition-risks_2410.21218.pdf][Huang 2024, Lifting the Veil on the LLM Supply Chain]]. Dependency composition of LLM
+    projects. Mostly the Python side, useful as contrast.
+11. [[file:papers/11-zhao2024-models-are-codes-malicious-model-hubs_2409.09368.pdf][Zhao 2024, Models Are Codes]]. Malicious model files on hubs (pickle and others).
+12. [[file:papers/12-gu2017-badnets-model-supply-chain_1708.06733.pdf][Gu 2017, BadNets]]. The classic paper on backdoored models. Read the intro and threat
+    model only.
+13. [[file:papers/13-thompson1984-reflections-on-trusting-trust.pdf][Thompson 1984, Reflections on Trusting Trust]]. Why build tools belong in an SBOM. 3 pages.
+
+Not PDFs:
+- [[https://www.databricks.com/blog/ggml-gguf-file-format-vulnerabilities][Databricks 2024, GGML GGUF file format vulnerabilities]]. Memory corruption in the
+  llama.cpp model parser.
+- [[https://arxiv.org/abs/2505.23786][Egashira 2025, Mind the Gap]]. A model that turns malicious only once quantized to GGUF.
+- Already in the archive: [[file:archive/papers/1-supply-chain-attacks/][Ladisa 2022, Ohm 2020, Okafor 2024]] for the general attack taxonomy.
+
+*** Vendored code and submodules
+
+No paper found that studies git submodules on their own (two searches).
+
+- Paper 4 (Tang, CCScanner) is the reference: it counts submodules among the ways C/C++
+  projects take dependencies.
+14. [[file:papers/14-reid2023-orphan-vulnerabilities-copied-code.pdf][Reid 2023, Orphan Vulnerabilities]]. Vulnerable code copied into repositories without a
+    package manager, and how long it stays unfixed.
+15. [[file:papers/15-woo2021-centris-modified-oss-reuse.pdf][Woo 2021, Centris]]. Detecting copied and modified C/C++ libraries by similarity. This is
+    the out-of-scope case; read to be able to say why.
+
+Not PDFs:
+- [[https://git-scm.com/book/en/v2/Git-Tools-Submodules][Pro Git, Submodules]] and [[https://git-scm.com/docs/gitmodules][gitmodules(5)]]. What is recorded where.
+- Guix manual, "origin Reference": =git-fetch= and the =recursive?= field of
+  =git-reference= (submodules).
+
+*** SBOMs for AI: models, datasets, versions
+
+16. [[file:papers/16-bennet2025-ai-bom-with-spdx3_2504.16743.pdf][Bennet 2025, AI BOM with SPDX 3.0]]. The AI and Dataset profiles field by field. 71 pages,
+    use as a reference.
+17. [[file:papers/17-rajbahadur2025-building-open-aibom-standard_2510.07070.pdf][Rajbahadur 2025, Building an Open AIBOM Standard in the Wild]]. How that standard was
+    made and what was hard. Read this one before 16.
+18. [[file:papers/18-mitchell2018-model-cards_1810.03993.pdf][Mitchell 2018, Model Cards]]. Where model documentation started.
+19. [[file:papers/19-gebru2018-datasheets-for-datasets_1803.09010.pdf][Gebru 2018, Datasheets for Datasets]]. The same for data.
+20. [[file:papers/20-ajibode2024-semantic-versioning-pretrained-models_2409.10472.pdf][Ajibode 2024, Semantic Versioning of Pre-trained Models]]. How models on Hugging Face
+    are versioned in practice. 46 pages, skim.
+21. [[file:papers/21-jiang2023-pretrained-model-reuse-hugging-face_2303.02552.pdf][Jiang 2023, Pre-Trained Model Reuse on Hugging Face]]. The model hub seen as a package
+    registry, with its supply chain risks.
+22. [[file:papers/22-spoczynski2025-atlas-ml-lifecycle-provenance_2502.19567.pdf][Spoczynski 2025, Atlas]]. Provenance and attestation across the ML lifecycle.
+
+Not PDFs:
+- [[https://cyclonedx.org/capabilities/mlbom/][CycloneDX ML-BOM]]. The other standard's answer.
+- [[https://peps.python.org/pep-0770/][PEP 770]]. SBOMs inside Python wheels, for native libraries bundled in packages like torch.
+
+** Added 2026-12-08: reproducibility and traceability, for a possible survey or comparison
+
+Notes are from memory and abstracts, not a full read. 24 to 26 and 32 are copies of
+papers already in the archive.
+
+*** Guix and Nix
+
+23. [[file:papers/23-courtes2022-secure-software-supply-chain-guix_2206.14606.pdf][Courtès 2022, Building a Secure Software Supply Chain with GNU Guix]]. How Guix
+    authenticates channels and ties binaries to source. Read first, it is the Guix view.
+24. [[file:papers/24-malka2025-nix-reproducible-builds-at-scale_2501.15919.pdf][Malka 2025, Does Functional Package Management Enable Reproducible Builds at Scale? Yes]].
+    Measurement study on nixpkgs. A model for the empirical half.
+28. [[file:papers/28-dolstra2006-purely-functional-deployment-model-phd-thesis.pdf][Dolstra 2006, The Purely Functional Software Deployment Model]] (PhD thesis). Long, use
+    as a reference: the part on scanning outputs for store path hashes is the run-time
+    dependency mechanism.
+
+*** Reproducible builds and verification
+
+25. [[file:papers/25-lamb2021-reproducible-builds-supply-chain-integrity_2104.06020.pdf][Lamb 2021, Reproducible Builds: Increasing the Integrity of Software Supply Chains]].
+    The overview by the Debian people. Short.
+29. [[file:papers/29-wheeler2005-diverse-double-compiling.pdf][Wheeler 2005, Countering Trusting Trust through Diverse Double-Compiling]]. The answer
+    to paper 13. Pairs with the full-source bootstrap.
+32. [[file:papers/32-torres-arias2019-in-toto-supply-chain-integrity.pdf][Torres-Arias 2019, in-toto]]. Attestations for each step of a supply chain.
+
+*** SBOMs: what kind, and how good
+
+26. [[file:papers/26-xia2023-sbom-empirical-study-where-we-stand_2301.05362.pdf][Xia 2023, An Empirical Study on Software Bill of Materials]]. What practitioners find
+    lacking.
+27. [[file:papers/27-cisa2023-types-of-sbom-documents.pdf][CISA 2023, Types of SBOM Documents]]. Design, Source, Build, Analyzed, Deployed, Runtime.
+    2 pages. A ready-made axis for comparing tools.
+- Already here: paper 5 (Balliu) as the model for a tool comparison, paper 6 (OmniBOR) for
+  the compiler recording its own inputs.
+- Already in the archive: [[file:archive/papers/7-cpp-build-tracing/][Yu 2024]] on the correctness of metadata-based SBOMs,
+  [[file:archive/papers/7-cpp-build-tracing/][Mirakhorli 2024]] landscape study of SBOM tools, [[file:archive/papers/2-sbom/][Sharma 2024, SBOM.EXE]].
+
+*** Provenance by tracing (older, outside the SBOM world)
+
+30. [[file:papers/30-guo2011-cde-automatic-application-packaging.pdf][Guo 2011, CDE]]. System call interposition to capture everything a program touches.
+31. [[file:papers/31-chirigati2013-reprozip-provenance-computational-reproducibility.pdf][Chirigati 2013, ReproZip]]. Same idea, aimed at reproducing experiments.
+
+Not PDFs:
+- [[https://wiki.debian.org/ReproducibleBuilds/BuildinfoFiles][Debian .buildinfo files]]. A build-time input record that came out of the reproducibility work.
+- [[https://guix.gnu.org/manual/en/html_node/Invoking-guix-challenge.html][guix challenge]] in the Guix manual.
+- [[https://guix.gnu.org/en/blog/2023/the-full-source-bootstrap-building-from-source-all-the-way-down/][Guix blog 2023, The Full-Source Bootstrap]].
+- [[https://github.com/bitcoin-core/guix.sigs][bitcoin-core/guix.sigs]]. Several people rebuild each release with Guix and sign the hashes.
+- [[https://github.com/google/oss-rebuild][google/oss-rebuild]]. Rebuilds npm, PyPI and crates packages and publishes attestations.
+- [[https://systemd.io/ELF_PACKAGE_METADATA/][systemd, ELF package metadata]]. Package identity stored in the binary itself.
+- [[https://slsa.dev/spec/v1.0/provenance][SLSA provenance]].
+
+* Competition
+
+Checked 2026-11-21 with about ten searches. Not a systematic review.
+
+** Andreas Bielk, build-observer (same idea on Debian and RPM)
+
+Traces file opens and program executions during a build with eBPF, attributes headers
+to Debian or RPM packages, writes a CycloneDX SBOM. Apache-2.0, one author, small.
+No paper found. No Nix or Guix support.
+
+Code read on 2026-11-21 (about 1,100 lines, not run):
+
+- Works fully locally: =observer build --sbom out.json=. Upload to the hosted service is
+  a separate command.
+- Headers only, like this project. Libraries (=*.a=, =*.so=) are excluded by default.
+- In practice C only: the filter keeps files under =/usr= ending in =.h= or =.pc=, so
+  =.hpp= and extensionless C++ headers are dropped.
+- Can lose data silently: events are dropped when the kernel buffer is full, the table
+  of tracked processes holds 10,240 entries and is never cleaned, paths are cut at 256
+  characters. (From reading, not tested.)
+- Transitive dependencies come from the package database, not from tracing.
+- Needs root.
+
+What the compiler's own report does better: no dropped events, no truncation, no root,
+every header regardless of extension. Usable as a baseline for C programs.
+
+- Slides (local copy): [[file:papers/1-bielk2025-build-observer-cpp-sboms-slides.pdf][papers/1-bielk2025-build-observer-cpp-sboms-slides.pdf]]
+- Slides (original): [[https://chains.proj.kth.se/workshop_4_assets/slides/high-quality-sboms-cpp.pdf][KTH CHAINS workshop, 2025-04-25]]
+- Code: [[https://github.com/sbom-observer/build-observer][build-observer]] (tracer), [[https://github.com/sbom-observer/observer-cli][observer-cli]] (SBOM generation)
+- Company: [[https://sbom.observer/][sbom.observer]]
+
+** waybill, by Kusari (closest on the Nix side)
+
+SBOM toolkit with a Nix mode. Separates run-time from build-only components. States that
+statically linked C libraries are not detected. No paper. Moves fast.
+
+- Repository: [[https://github.com/kusari-oss/waybill][kusari-oss/waybill]]
+- The relevant change, merged 2026-11-11: [[https://github.com/kusari-oss/waybill/pull/1452][PR #1452]] and [[https://github.com/kusari-oss/waybill/issues/1423][issue #1423]]
+- Author of that change: [[https://github.com/mlieberman85][mlieberman85 on GitHub]]
+
+** Bomfather (Srinivasan, Naveen, Naveen)
+
+eBPF tracing of file accesses during a build. One build evaluated, no package attribution.
+
+- Paper (local copy): [[file:papers/3-srinivasan2025-bomfather-build-tracing_2503.02097.pdf][papers/3-srinivasan2025-bomfather-build-tracing_2503.02097.pdf]]
+- Paper (arXiv): [[https://arxiv.org/abs/2503.02097][arXiv:2503.02097]]
+
+** Other Nix SBOM tools (comparison points now that the project is on Guix)
+
+- [[https://github.com/tiiuae/sbomnix][sbomnix]]
+- [[https://github.com/nikstur/bombon][bombon]]
+
+waybill above is in the same position: closest on the Nix side, not a Guix tool.
+
+** TODO Check the state of SBOM export in Guix itself (guix-devel, existing tools)
+
+Not checked yet. Needed before claiming nothing comparable exists on Guix.
+
+* What is different here
+
+- Works on Guix, where a file path identifies its package exactly.
+- Resolves every component to source URL, hash and patches.
+- Needs no root.
+- Can follow dependencies across separately built packages (level 3).
+
+* Before investing much time
+
+** TODO Show the level 1 scope to someone at the university who can approve the topic
+
+* Second option: why builds fail to reproduce, Guix vs Debian
+
+Written down 2026-12-08. An alternative to the header-trace project, not an extension
+of it. Not started, not discussed with anyone yet.
+
+First written as Guix vs poudriere. Changed the same day to stay on Linux: FreeBSD
+changes kernel, libc, compiler and linker at once, so a difference could not be pinned
+on the isolation model.
+
+** The idea in one paragraph
+
+Take the same upstream software, at the same version, built twice under Guix and twice
+under Debian (a clean chroot build, the traditional model). Diff each pair and classify
+every difference with one taxonomy of causes (timestamps, build paths, ordering,
+parallelism, host leakage, and so on). The result is a table of causes against build
+systems: which causes the functional model removes that a clean chroot does not, and
+which survive in both.
+
+** What would make it interesting
+
+- Causes removed by Guix but not by Debian: expected, but has to be shown.
+- Causes removed by neither: upstream's fault. Probably the largest group.
+- Causes removed by Debian but not by Guix: a real finding if the group is not empty.
+
+** Design points to settle
+
+- Compare within each system only (does it reproduce its own build), never a Guix binary
+  against a Debian binary.
+- Matching packages is the main cost: same upstream version, comparable options and
+  patches. This points to a few dozen hand-picked packages, not thousands.
+- What the second build varies. Debian's =reprotest= deliberately varies time, hostname,
+  build path, core count and more. A second Guix build varies almost nothing by default.
+  The two sides must be made comparable, or the asymmetry must be stated.
+- How much of the Debian side to build, and how much to take from published data: Debian
+  has years of public results and a catalogue of known causes per package (the
+  reproducible-builds notes repository).
+- Debian is the most studied system in this field. The contribution is the comparison,
+  not the Debian half.
+- Can run on one machine: Guix natively, Debian in a virtual machine or container.
+
+** Alternative pairing: Guix vs Nix
+
+Same isolation model, different packagers. A failure in both points to upstream; a failure
+in one points to a packaging choice. Easiest package matching, and Malka's dataset covers
+the Nix half. Does not test the isolation-model question.
+
+** Risk
+
+The answer may be unsurprising: Guix fixes the environment causes, nothing fixes the
+upstream causes. Check with the pilot below before committing.
+
+** TODO Pilot: five packages known to be unreproducible in Guix, look up or test how they behave in Debian
+** TODO Search for an existing Guix vs Debian (or any cross-distro) reproducibility comparison
+** TODO Talk to the supervisor about this option before doing more than the pilot
+
+** Reading
+
+- Paper 24 (Malka 2025): the same kind of study on nixpkgs. The method to borrow.
+- Paper 37 (Drexel 2025): the same for Arch, from running a rebuilder.
+- Paper 25 (Lamb 2021): the overview and the vocabulary, from the Debian side.
+- Paper 23 (Courtès 2022): the Guix side.
+- [[https://qa.guix.gnu.org/reproducible-builds][Guix QA, reproducible builds]]: where to find candidates for the pilot.
+- [[https://tests.reproducible-builds.org/debian/][tests.reproducible-builds.org, Debian]]: Debian's public results.
+- [[https://salsa.debian.org/reproducible-builds/reproducible-notes][reproducible-notes]]: the catalogue of known issues per Debian package. A ready-made taxonomy.
+- [[https://reproducible-builds.org/docs/][reproducible-builds.org documentation]]: the known sources of non-determinism.
+- [[https://salsa.debian.org/reproducible-builds/reprotest][reprotest]] and [[https://diffoscope.org/][diffoscope]]: the standard variation and diffing tools.
+- To find: RepLoc and RepTrace (automatic localisation of the cause of an unreproducible
+  build), and empirical studies of unreproducible builds in Debian. Not downloaded.
+
+** Other reproducibility ideas considered the same day
+
+- Early cutoff: how many rebuilds would be saved if identical outputs stopped the rebuild
+  from spreading (Nix content-addressed derivations, Build Systems à la Carte). Closest to
+  the incremental computing background.
+- Long-term reproducibility: =guix time-machine= back N years, what still builds.
+- Fixing unreproducible Guix packages and sending the patches.
+
+* Third option: trusting a binary because independent builders agree
+
+Written down 2026-12-08, while brainstorming. Not started, not discussed with anyone yet.
+Furthest from anything already begun.
+
+** The idea in one paragraph
+
+Several independent builders each rebuild a package and publish a signed statement
+"this input gave this output hash" (an SLSA-style attestation). A client installs a
+binary only if enough of them agree. Reproducible builds are what make the statements
+comparable.
+
+** It already exists in several forms
+
+- Trustix (Tweag, for Nix): each builder keeps an append-only Merkle log of input hash to
+  output hash; the client follows several logs and applies a policy. Looks dormant; check.
+- Debian: rebuilderd plus an apt transport requiring in-toto attestations from k of n
+  rebuilders.
+- CHAINIAC (paper 33): the version with real consensus machinery.
+- Bitcoin's guix.sigs: people, GPG and a git repository.
+- Lila (Julien Malka, for Nix): collects build hashes from users. Scope not checked.
+
+** What is needed beyond "k of n agree"
+
+- Stopping a builder from telling different people different hashes: transparency logs.
+- Agreement all the way down: a derivation hash names the recipes of the inputs, not their
+  bits, so a vote on one package assumes agreement on its closure. Content-addressed
+  derivations are the proper fix. This is where the early cutoff idea meets this one.
+- Freshness and rollback: an old quorum replayed. See TUF (paper 34).
+- Whose votes count, and how independent the builders really are. Open problem.
+- What to do when builders disagree, or when a package does not reproduce.
+- Membership changes and key rotation. Only a single shared verdict needs real consensus.
+
+** Where there might be room
+
+- A client-side "install only if k servers agree" policy for Guix. To check first: whether
+  Guix already has one (guix-devel). =guix challenge= only compares after the fact.
+- Measuring how often independent Guix builders actually agree, closure included, and how
+  independent the existing build farms are. Smaller and self-contained.
+
+** TODO Check whether Guix already has a k-of-n substitute policy
+** TODO Read Russ Cox's post, the Trustix README and CHAINIAC before anything else
+
+** Reading
+
+Start here (not PDFs):
+- [[https://research.swtch.com/tlog][Russ Cox, Transparent Logs for Skeptical Clients]]. The clearest explanation of Merkle logs.
+- [[https://github.com/nix-community/trustix][nix-community/trustix]] and the Tweag blog posts introducing it (2020).
+- Guix manual: "On Trusting Binaries" (under Substitutes) and [[https://guix.gnu.org/manual/en/html_node/Invoking-guix-challenge.html][Invoking guix challenge]].
+
+Papers:
+33. [[file:papers/33-nikitin2017-chainiac-collectively-signed-verified-builds.pdf][Nikitin 2017, CHAINIAC]]. Collective signing plus verified builds for software updates.
+34. [[file:papers/34-samuel2010-tuf-survivable-key-compromise.pdf][Samuel 2010, Survivable Key Compromise in Software Update Systems]]. The TUF paper:
+    thresholds, roles, rollback and freeze attacks.
+35. [[file:papers/35-crosby2009-tamper-evident-logging.pdf][Crosby 2009, Efficient Data Structures for Tamper-Evident Logging]]. Where the log design
+    comes from. Background.
+36. [[file:papers/36-al-bassam2018-contour-binary-transparency_1712.08427.pdf][Al-Bassam 2018, Contour]]. Binary transparency specifically. Background.
+37. [[file:papers/37-drexel2025-independent-verifier-arch-linux_2505.21642.pdf][Drexel 2025, Reproducible Builds and Insights from an Independent Verifier for Arch Linux]].
+    A recent practical report from running a rebuilder.
+38. [[file:papers/38-laurie2014-certificate-transparency.pdf][Laurie 2014, Certificate Transparency]] (ACM Queue). The transparency log idea as first
+    deployed. Background.
+39. [[file:papers/39-newman2022-sigstore-software-signing-for-everybody.pdf][Newman 2022, Sigstore: Software Signing for Everybody]] (CCS 2022). The transparency log
+    people actually use now. Background.
+- Already here: 32 (in-toto, for layouts and thresholds), 23 (Courtès, how Guix authenticates
+  channels), 28 (Dolstra's thesis, the chapter on the intensional model, for the closure
+  problem), 29 (Wheeler, diversity as a defence), 24 (Malka, how often builds agree).
+
+Not a PDF:
+- [[https://slsa.dev/spec/v1.0/verification_summary][SLSA, verification summary attestations]].
+
+* Archive
+
+Everything from earlier discussions is in [[file:archive/][archive/]]:
+
+- [[file:archive/nix-maven-sbom-proposal.md][Maven + Nix proposal]]
+- [[file:archive/notes/sbom-completeness-notes.md][CycloneDX completeness idea (parked)]]
+- [[file:archive/notes/discussion-notes.md][Discussion notes of 2026-11-20]]
+- [[file:archive/papers/README.md][Full reading guide]] and [[file:archive/papers/reading-checklist.md][checklist]] (28 papers in seven folders)

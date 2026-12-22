@@ -1,0 +1,212 @@
+#+title: Plan Human
+#+startup: inlineimages
+
+* TODO print nix phd thesis
+* TODO read all the blogs
+* learning
+** DONE guix, finish the manual and the cookbook
+** TODO Make
+** TODO autotools
+** DONE learn guile, maybe make a little script in it
+*** DONE make a dot graph from makefile
+do it in rust ocaml and guile
+** TODO read on packagin wheels with c/cpp deps
+** TODO read cycloneDX and spdx spec
+** IDEA learn how to pacakge on deb
+*** TODO make a deb vm on guix
+** read shepherd manual
+
+* trace a simple cpp package
+** DONE understand variants
+https://guix.gnu.org/cookbook/en/html_node/Package-Variants.html
+** DONE understand how to trace with env variables and flags
+https://earthly.dev/blog/make-flags/
+#+begin_src scheme
+(define-public minizip-ng-compat
+  (package/inherit minizip-ng
+    (name "minizip-ng-compat")
+    (arguments
+     (substitute-keyword-arguments arguments
+       ((#:configure-flags flags)
+        #~(delete "-DMZ_COMPAT=OFF" #$flags))))))
+#+end_src
+Just trying to understand how to append to flags already existing
+** TODO tried approaches that fail
+#+begin_src scheme
+(define-module (cedb packages variants)
+  #:use-module (gnu packages base)
+  #:use-module (guix download)
+  #:use-module (guix utils)
+  #:use-module (guix packages)
+  #:use-module (guix gexp))
+
+(define-public hello-trace
+  (package
+   (inherit hello)
+   (name "hello-trace")
+   (version "2.2")
+   (source (origin
+            (method url-fetch)
+            (uri (string-append "mirror://gnu/hello/hello-" version
+                                ".tar.gz"))
+            (sha256
+             (base32
+              "0lappv4slgb5spyqbh6yl5r013zv72yqg2pcl30mginf3wdqd8k9"))))
+   (arguments
+    (substitute-keyword-arguments
+     arguments
+     ((#:make-flags flags #~(list))
+      #~(cons "CC=gcc -H" #$flags))))))
+
+(define-public coreutils-trace
+  (package
+   (inherit coreutils)
+   (name "coreutils-trace")
+   (version "9.1")
+   (outputs (cons "trace-headers" (package-outputs coreutils)))
+   (arguments
+    (substitute-keyword-arguments
+     arguments
+     ((#:tests? _ #f) #f)
+     ((#:phases phases #~%standard-phases)
+      #~(modify-phases #$phases
+          (add-before 'build 'set-tracing
+            (lambda _
+              (mkdir #$output:trace-headers)
+              (setenv "SUNPRO_DEPENDENCIES" #$output:trace-headers)))))))))
+#+end_src
+*** TODO explain why -H and SUNPRO_DEPENCIES don't work
+** DONE gather .deps into an output
+#+begin_src scheme
+(define-public hello-trace-2
+  (package
+    (inherit hello)
+    (name "hello-trace-2")
+    (arguments
+     (substitute-keyword-arguments
+         arguments
+       ((#:modules modules %default-gnu-modules)
+        `((srfi srfi-26) . ,modules))
+       ((#:phases phases #~%standard-phases)
+        #~(modify-phases #$phases
+            (add-after 'build 'get-headers
+              (lambda _
+                (mkdir-p #$output:trace-headers)
+                (let* ((dep-dirs (find-files "." "\\.deps$" #:directories? #t)))
+                  (map (cut format #t "~a\n" <>) dep-dirs)
+                  (map (cut copy-recursively <> #$output:trace-headers) dep-dirs))))))))))
+#+end_src
+** TODO try a whole tree with transformation
+Now we can with autotools generate one small tree with
+headers in .Po autotools format
+#+begin_src scheme
+(define (transform pkg)
+  (if (not (eq? gnu-build-system
+                (package-build-system pkg)))
+      pkg
+      (package/inherit pkg
+        (name (string-append (package-name pkg) "-trace-transform"))
+        (outputs (cons "trace-headers" (package-outputs pkg)))
+        (arguments
+         (substitute-keyword-arguments
+             arguments
+           ((#:modules modules %default-gnu-modules)
+            `((srfi srfi-26) . ,modules))
+           ((#:phases phases #~%standard-phases)
+            #~(modify-phases #$phases
+                (add-after 'build 'get-headers
+                  (lambda _
+                    (mkdir-p #$output:trace-headers)
+                    (let* ((dep-dirs (find-files "." "\\.deps$" #:directories? #t)))
+                      (for-each (cut format #t "~a\n" <>) dep-dirs)
+                      (for-each (cut copy-recursively <> #$output:trace-headers) dep-dirs)))))))))))
+#+end_src
+the problem is we carry too much of the tree for experiments
+*** TODO figure out #:cut? method to transform to remove some big native-inputs
+#+begin_src sh :dir ~/packages :results file :file curl-graph.svg
+guix graph -L . --path curl gcc | dot -Tsvg
+#+end_src
+graph to gcc doesn't work because it goes to bootstrap but
+the gcc curl depends on is part of bootstrap binaries which are not
+public packages. The following script does BFS over explicit inputs
+to the first package whose name starts with prefix var
+**** slop
+#+begin_src scheme :tangle ~/research/scripts/path-to.scm
+(use-modules (guix packages) (srfi srfi-1) (ice-9 match) (ice-9 q)
+             (cedb packages variants))
+
+(define prefix (or (getenv "TARGET") "stage0"))
+
+(define (inputs p)
+  (filter-map (match-lambda ((_ (? package? d) . _) d) (_ #f))
+              (package-direct-inputs p)))
+
+(define (bfs start)
+  (let ((seen (make-hash-table)) (q (make-q)))
+    (enq! q (list start))
+    (let loop ()
+      (if (q-empty? q)
+          #f
+          (let* ((path (deq! q)) (p (car path)))
+            (if (and (not (eq? p start))
+                     (string-prefix? prefix (package-name p)))
+                (reverse path)
+                (begin
+                  (for-each (lambda (d)
+                              (unless (hashq-ref seen d)
+                                (hashq-set! seen d #t)
+                                (enq! q (cons d path))))
+                            (inputs p))
+                  (loop))))))))
+
+(define (label p)
+  (string-append (package-name p) "@" (package-version p)))
+
+;; With DOT set, print the path as a Graphviz digraph instead of a list.
+(define (print-dot path)
+  (format #t "digraph \"path to ~a\" {~%" prefix)
+  (format #t "  node [shape = box, fontname = sans];~%")
+  (for-each (lambda (from to)
+              (format #t "  ~s -> ~s;~%" (label from) (label to)))
+            (drop-right path 1) (cdr path))
+  (format #t "}~%"))
+
+(match (bfs curl-trace-transform)
+  (#f (format (current-error-port) "no path to ~a*~%" prefix)
+      (exit 1))
+  (path (if (getenv "DOT")
+            (print-dot path)
+            (for-each (lambda (p) (format #t "~a~%" (label p))) path))))
+#+end_src
+
+#+RESULTS:
+
+#+begin_src sh :dir ~/packages :results file :file path-to-gcc.svg
+DOT=1 TARGET=gcc guix repl -L . ~/research/scripts/path-to.scm 2>/dev/null \
+  | dot -Tsvg
+#+end_src
+
+#+RESULTS:
+#+attr_org: :width 200
+[[file:../packages/path-to-gcc.svg]]
+
+Result (2026-12-21): the way into the bootstrap is gnutls -> texinfo (native
+input) -> glibc-utf8-locales, which lists glibc as an explicit input; from glibc
+the mapping walks the whole commencement chain down to stage0-posix:
+curl -> gnutls -> texinfo -> glibc-utf8-locales -> glibc -> gcc-cross-boot0
+curl -> gnutls -> texinfo -> glibc-utf8-locales -> gzip -> gcc (final)
+curl -> gnutls -> texinfo -> glibc-utf8-locales -> glibc -> gzip-mesboot -> tcc-boot0 -> stage0-posix
+So the #:cut? has to catch this edge (or anything defined in commencement.scm).
+
+*** TODO figure out the chain storepath of .h file -> header store paths
+*** TODO make sbom from that whole tree
+
+** TODO make a list of bigger packages
+- [X] curl
+- guix daemon
+- ML stuff
+- a langauge itself would be interesting, ysh?
+* recursively trace cpp package
+* build an anylinux wheel for a py package with heavy cpp with sbom inside
+* compare against available tools
+* rust if time
