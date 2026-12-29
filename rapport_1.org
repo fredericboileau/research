@@ -30,14 +30,14 @@ des dépendances. De plus, le système Guix rend possible une mécanique
 de scripting de paquets qui permet de modifier un paquet et ses dépendances
 aisément. Nous proposons d'utiliser cette mécanique pour extraire de
 l'information de compilation qui nous permet dans un premier temps
-d'essayer de resserer la borne supérieure que le système par défaut donne
+d'essayer de resserrer la borne supérieure que le système par défaut donne
 à l'ensemble de dépendances d'un paquet. Dans un second temps nous pouvons
-aussi utilisation les informations venant de l'instrumentation de la construction
+aussi utiliser les informations venant de l'instrumentation de la construction
 de paquets pour déterminer quels fichiers des dépendances ont été compilés
-dans l'exécutable ou la librairie finale. Celà nous permettrait d'ajouter de
-l'information VEX sur les vulnérabilités reportées au niveau paquet;
-si le fichier problématique (récupérable à travers la base de données OSV)
-a été inclu.
+dans l'exécutable ou la librairie finale. Cela nous permettrait d'ajouter de
+l'information VEX sur les vulnérabilités reportées au niveau paquet,
+selon que le fichier problématique (récupérable à travers la base de données OSV)
+a été inclus ou non.
 
 @@latex:\smallskip\noindent\textbf{Mots-clés :}@@ SBOM, Guix, C/C++,
 reproductibilité, provenance, VEX
@@ -97,7 +97,7 @@ Les avantages de Guix sont les suivants :
   les ports dans le monde FreeBSD). Cela veut dire que nous avons l'information
   disponible sur chaque système sur tout le code source potentiellement inclus
   dans l'arbre.
-- Guix est orienté vers la reproducibilité et; tout ce qui est disponible au paquet
+- Guix est orienté vers la reproductibilité, et tout ce qui est disponible au paquet
   est inscrit explicitement (runtime et build time deps), et c'est garanti.
   Tout paquet est construit dans un environnement isolé (sandbox) sans accès
   réseau, où toutes les dépendances sont explicitement inscrites. Cela nous donne
@@ -113,6 +113,11 @@ Les avantages de Guix sont les suivants :
 - Guix est hackable : nous pouvons effectuer des /transformations de paquets/
   (incluant leurs dépendances) qui nous permettent de collecter des informations
   pertinentes pour les SBOM.
+- Guix a une fonctionnalité de « time travel » qui nous permet de nous déplacer
+  dans le temps pour /tous les paquets/ (tout le système en fait). Cela nous permet
+  de prendre une version des paquets exactement au moment de l'introduction d'une CVE
+  pour examiner sa propagation/résolution. Avec un système à jour (qui serait une « moving target ») il serait
+  plus difficile d'observer les CVE dont nous voulons examiner les répercussions.
 
 Ce que nous faisons comme première délinéation d'utilisation de la plateforme
 Guix pour avoir de la bonne information pour créer un SBOM utile est de
@@ -130,6 +135,13 @@ DAG de paquets pour que, lors de la compilation, l'information de dépendances
 générée par la suite autotools soit conservée. C'est un proof of concept
 de la transformation de paquet et une introduction à ce genre de programmation
 pour l'auteur.
+
+Nous faisons le commentaire qu'une première étape logique aurait été
+de faire un SBOM dans un format standard (e.g. CycloneDX) en utilisant
+les riches informations de Guix. Cependant c'est un travail déjà en cours
+dans l'écosystème Nix et devrait être facile après avoir expérimenté avec
+le scripting en Guile Scheme qui parcourt le store que nous examinons dans
+une section plus loin dans le document.
 
 
 * Garder l'information de dépendances

@@ -8,6 +8,12 @@ in the archive were written for Nix; read =/nix/store= as =/gnu/store= there.
 Updated 2026-12-10: step 0 is half done and has been rewritten around what the first
 experiments showed. Two tracing methods: collect Automake's own =.deps= files first,
 then "compilation database, then replay" for the other build systems.
+* Related work spotted 2026-12-29 (not cited in rapport_1 yet)
+- OmniBOR paper (arXiv 2402.08980): gitoid ADG, build tracing, hand-made 2-CVE DB; MiniZip CVE-2023-45853 example
+- Yocto kernel CVE filtering by compiled files (oe-core patch series, 2025)
+- Build tracing vs declared deps: Licker & Rice ICSE 2019, BuildFS OOPSLA 2020 (to verify)
+- sbomnix (Nix → CycloneDX/SPDX, runtime vs buildtime)
+- CVE fix-commit datasets: CVEfixes, MoreFixes, Big-Vul (to verify)
 * human
 ** trace a simple cpp package
 *** DONE understand variants
