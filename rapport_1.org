@@ -1,11 +1,48 @@
-#+title: Rapport 1
+#+title: Rapport préliminaire: Utiliser Guix pour la génération de SBOM
 #+author: Frederic Boileau
+#+options: toc:nil
+#+latex_header: % arXiv-preprint title block: title between rules, author block, abstract below
+#+latex_header: % fill in \affil{...} and \email{...} below (leave empty to hide the line)
+#+latex_header: \makeatletter\def\@affil{}\def\@email{}\newcommand{\affil}[1]{\def\@affil{#1}}\newcommand{\email}[1]{\def\@email{#1}}
+#+latex_header: \renewcommand{\maketitle}{\begin{center}\rule{\linewidth}{2pt}\par\vspace{0.7em}{\Large\bfseries\@title\par}\vspace{0.5em}\rule{\linewidth}{0.6pt}\par\vspace{1.4em}{\bfseries\@author\par}\ifx\@affil\@empty\else\vspace{0.2em}{\small\@affil\par}\fi\ifx\@email\@empty\else{\small\texttt{\@email}\par}\fi\vspace{0.4em}{\small\@date\par}\end{center}\vspace{0.6em}}\makeatother
+#+latex_header: \renewcommand{\abstractname}{Résumé}
+#+latex_header: \affil{}
+#+latex_header: \email{}
+#+latex_header: \usepackage[margin=2.5cm]{geometry}
+#+latex_header: \usepackage{xcolor}
+#+latex_header: \usepackage{listings}
+#+latex_header: \usepackage{etoolbox}
+#+latex_header: % every section after the first starts on a new page
+#+latex_header: \pretocmd{\section}{\ifnum\value{section}>0 \clearpage\fi}{}{}
+#+latex_header: \usepackage{xurl}
+#+latex_header: % One Light palette
+#+latex_header: \definecolor{olfg}{HTML}{383A42}\definecolor{olpurple}{HTML}{A626A4}\definecolor{olblue}{HTML}{4078F2}\definecolor{olcyan}{HTML}{0184BC}\definecolor{olorange}{HTML}{C18401}\definecolor{olred}{HTML}{E45649}\definecolor{olgreen}{HTML}{50A14F}\definecolor{olgrey}{HTML}{A0A1A7}\definecolor{olrule}{HTML}{D4D4D8}
+#+latex_header: \lstdefinelanguage{scheme}{morekeywords={define,define-public,define-module,lambda,let,let*,if,or,and,not,cond,match,begin,unless,when,use-modules},morekeywords=[2]{package,origin,inherit,package/inherit,modify-phases,add-before,add-after,substitute-keyword-arguments,package-mapping},morekeywords=[3]{for-each,map,filter-map,cons,list,member,eq?,cadr,assoc-ref,string-append,string-drop,mkdir,mkdir-p,setenv,find-files,copy-recursively,format,cut,call-with-output-file},morekeywords=[4]{\#:phases,\#:modules,\#:tests?,\#:implicit-inputs?,\#:directories?},morekeywords=[5]{\%standard-phases,\%default-gnu-modules,\%final-inputs},sensitive=true,morecomment=[l];,morestring=[b]",alsoletter={-*/?!\#:\%},alsodigit={-}}
+#+latex_header: \lstset{basicstyle=\ttfamily\footnotesize\color{olfg},keywordstyle=\color{olpurple}\bfseries,keywordstyle=[2]\color{olblue}\bfseries,keywordstyle=[3]\color{olcyan},keywordstyle=[4]\color{olorange},keywordstyle=[5]\color{olred},commentstyle=\color{olgrey}\itshape,stringstyle=\color{olgreen},columns=fullflexible,keepspaces=true,upquote=true,showstringspaces=false,backgroundcolor=\color{white},frame=none,xleftmargin=20pt,numberstyle=\tiny\color{olgrey},numbersep=8pt}
+#+latex_header: % keep every code block on one page: wrap it in a minipage
+#+latex_header: \BeforeBeginEnvironment{lstlisting}{\par\noindent\begin{minipage}{\linewidth}}
+#+latex_header: \AfterEndEnvironment{lstlisting}{\end{minipage}\par\medskip}
 
 
+
+#+begin_abstract
+Le règlement européen sur la cyberrésilience rend les SBOM obligatoires pour de
+nombreux logiciels, mais pour les projets C/C++ dont les dépendances viennent du
+gestionnaire de paquets système, il est difficile de savoir avec exactitude quel
+code a été inclus. Nous proposons d'utiliser Guix, dont les constructions isolées
+et entièrement déclarées donnent gratuitement une borne supérieure conservatrice
+des dépendances, et de resserrer cette borne en conservant, par une
+transformation récursive des paquets, l'information d'inclusion des en-têtes
+produite lors de la compilation. Nous présentons un premier prototype qui
+récupère cette information pour les paquets construits avec Autotools.
+
+@@latex:\smallskip\noindent\textbf{Mots-clés :}@@ SBOM, Guix, C/C++,
+reproductibilité, provenance, VEX
+#+end_abstract
 
 * Introduction
-Pour savoir si notre logiciel est sécuritaire, il est impératif de savoir de quoi
-il est composé. Incorporer un SBOM est maintenant requis pour de nombreux
+Pour savoir si notre logiciel est sécuritaire, il est impératif de savoir de
+quoi il est composé. Incorporer un SBOM est maintenant requis pour de nombreux
 projets logiciels par l'acte de cyber résilience de l'Union européenne. Or, pour
 qu'un SBOM soit fiable, il faut qu'il soit aussi exact et complet que possible,
 et conservateur : il vaut mieux inclure des dépendances non utilisées que le
@@ -17,34 +54,36 @@ dépendances sont récupérées à la source et on peut générer un fichier Car
 qui comprend la révision exacte sous forme de SHA. La situation est comparable
 pour Go.
 
-La situation pour les langages C et C++ est plus complexe. Ces derniers n'ont jamais
-vu apparaître de gestionnaire de paquets standard. Les librairies sont le plus
-souvent soit distribuées en incluant le code source directement (vendored copy)
-dans le dépôt git (souvent sous forme de sous-modules git), soit gérées
-par le gestionnaire de paquets système. Les deux cas sont problématiques pour différentes
-raisons. Dans le cas des sous-modules, nous sommes réduits à gérer manuellement les
-dépendances (et donc aussi leur inventaire) ; dans le deuxième, nous sommes
-dans une situation difficile à inventorier et dont le produit final est d'ailleurs
-non reproductible (la situation de la reproductibilité n'est pas sans espoir, même
-pour les distributions *binaires*, comme nous le verrons plus loin). Dans
-un système comme Arch Linux, les paquets sont créés par un fichier PKGBUILD qui
-est une recette écrite dans un format lisible par bash. Les dépendances sont indiquées
-par le nom des paquets correspondants. Pour utiliser une librairie C/C++, on fait
-un include dans le code source, on fait le linking de manière dynamique et le loader
-fait la résolution après l'installation. Cela pose des problèmes pour le SBOM.
-Premièrement, certaines librairies sont /headers only/, particulièrement souvent
-en C++, et sont donc silencieuses. Deuxièmement, résoudre la version exacte du code
-inclus dans le projet est difficile. La base de données de paquets est en mouvement
-constant (la dépendance peut être /bumpée/ sans affecter le paquet qui l'inclut),
-et *spécifier avec exactitude le code auquel nous avons linké est très difficile*.
-Nous devons remonter l'arbre de dépendances en accédant aux fichiers .BUILDINFO
-(https://man.archlinux.org/man/BUILDINFO.5) pour avoir de l'information sur les
-composantes qui étaient incluses lors de la construction de chaque paquet dans le
-DAG de dépendances. Nous notons que ce problème est contagieux à tout système
-utilise des librairies C/Cpp. Par exemple cgo pour Go ou encore les wheels
-python qui peuvent inclure des extensions C natives (ou Fortran, Rust) etc qui
-ne sont pas couvertes par l'information d'inventaire (du travail est en cours à
-ce sujet: https://peps.python.org/pep-0770/)
+La situation pour les langages C et C++ est plus complexe. Ces derniers n'ont
+jamais vu apparaître de gestionnaire de paquets standard. Les librairies sont le
+plus souvent soit distribuées en incluant le code source directement (vendored
+copy) dans le dépôt git (souvent sous forme de sous-modules git), soit gérées
+par le gestionnaire de paquets système. Les deux cas sont problématiques pour
+différentes raisons. Dans le cas des sous-modules, nous sommes réduits à gérer
+manuellement les dépendances (et donc aussi leur inventaire) ; dans le deuxième,
+nous sommes dans une situation difficile à inventorier et dont le produit final
+est d'ailleurs non reproductible (la situation de la reproductibilité n'est pas
+sans espoir, même pour les distributions /binaires/, comme nous le verrons plus
+loin). Dans un système comme Arch Linux, les paquets sont créés par un fichier
+PKGBUILD qui est une recette écrite dans un format lisible par bash. Les
+dépendances sont indiquées par le nom des paquets correspondants. Pour utiliser
+une librairie C/C++, on fait un include dans le code source, on fait le linking
+de manière dynamique et le loader fait la résolution après l'installation. Cela
+pose des problèmes pour le SBOM.  Premièrement, certaines librairies sont
+« headers only », particulièrement souvent en C++, et sont donc silencieuses.
+Deuxièmement, résoudre la version exacte du code inclus dans le projet est
+difficile. La base de données de paquets est en mouvement constant (la
+dépendance peut être « bumpée » sans affecter le paquet qui l'inclut), et
+/spécifier avec exactitude le code auquel nous avons linké est très difficile/.
+Nous devons remonter l'arbre de dépendances en accédant aux fichiers
+.BUILDINFO[fn:: https://man.archlinux.org/man/BUILDINFO.5] pour avoir de
+l'information sur les composantes qui étaient incluses lors de la construction
+de chaque paquet dans le DAG de dépendances. Nous notons que ce problème est
+contagieux à tout système qui utilise des librairies C/C++. Par exemple, cgo
+pour Go ou encore les wheels Python, qui peuvent inclure des extensions natives
+en C (ou Fortran, Rust, etc.)  qui ne sont pas couvertes par l'information
+d'inventaire (du travail est en cours à ce sujet[fn:: PEP 770 :
+https://peps.python.org/pep-0770/]).
 
 Nous présentons Guix comme une plateforme idéale pour créer des paquets
 accompagnés d'un SBOM fidèle et proposons d'investiguer les manières
@@ -55,44 +94,47 @@ Les avantages de Guix sont les suivants :
   les ports dans le monde FreeBSD). Cela veut dire que nous avons l'information
   disponible sur chaque système sur tout le code source potentiellement inclus
   dans l'arbre.
-- Guix est reproductible et explicite sur tout ce qui est inclus dans un paquet.
+- Guix est reproductible et donc tout ce qui est disponible au paquet
+  est inscrit explicitement, et c'est garanti.
   Tout paquet est construit dans un environnement isolé (sandbox) sans accès
   réseau, où toutes les dépendances sont explicitement inscrites. Cela nous donne
-  donc un DAG de dépendances *conservateur* (/upper bound/) gratuitement. La
+  donc un DAG de dépendances /conservateur/ (« upper bound ») gratuitement. La
   reproductibilité est facile à confondre avec l'information de provenance ;
-  notre argument est essentiellement que *toute la machinerie de
-  reproductibilité nous donne un environnement. Par exemple, les patchs
-  que les distributions appliquent souvent au code source d'amont sont tous
-  inventoriés de manière explicite et facilement accessibles dans le /store/ Guix.
-  où avoir une bonne information de provenance est beaucoup plus aisé*
-- Guix est hackable : nous pouvons effectuer des *transformations de paquets*
+  notre argument est essentiellement que /toute la machinerie de
+  reproductibilité nous donne un environnement qui aide grandement à produire
+  de l'information d'inventaire exhaustive et précise./ C'est un état de fait
+  d'où les autres distributions peuvent se rapprocher (par exemple en construisant
+  les paquets systématiquement dans des chroot et en utilisant les fichiers
+  tels que .BUILDINFO dans Arch Linux), mais c'est un ajout et non un principe
+  fondateur de ces distributions, avec des garanties qui semblent moindres.
+- Guix est hackable : nous pouvons effectuer des /transformations de paquets/
   (incluant leurs dépendances) qui nous permettent de collecter des informations
   pertinentes pour les SBOM.
 
 Ce que nous présentons comme première délinéation d'utilisation de la plateforme
 Guix pour avoir de la bonne information pour créer un SBOM utile est de
-*conserver l'information sur l'inclusion de fichiers source lors de la
-compilation d'un projet écrit en C/C++*. Cela nous permet d'avoir plus d'information
-sur quels fichiers utilisent quelle partie d'une librairie, ce qui est une
-information beaucoup plus fine que simplement tous les paquets disponibles en
-tant qu'inputs ou native-inputs lors de l'assemblage du paquet (/build/). Cela
-nous permettrait dans un second temps de générer de l'information VEX pour trier
-les faux positifs : lorsqu'une librairie avec une CVE est incluse, sommes-nous
-réellement affectés ?
+/conserver l'information sur l'inclusion de fichiers source lors de la
+compilation d'un projet écrit en C/C++/. Cela nous permet d'avoir plus
+d'information sur quels fichiers utilisent quelle partie d'une librairie, ce qui
+est une information beaucoup plus fine que simplement tous les paquets
+disponibles en tant qu'inputs ou native-inputs lors de l'assemblage du paquet
+(« build »). Cela nous permettrait dans un second temps de générer de
+l'information VEX pour trier les faux positifs : lorsqu'une librairie avec une
+CVE est incluse, sommes-nous réellement affectés ?
 
-Avec la plateforme Guix, nous avons donc très facilement une /upper bound/, un estimé
-conservateur du SBOM (en fait immédiatement disponible, modulo des questions de formatage
-et de léger scriptage), mais avec un peu de hacking sur les paquets, nous pouvons
-resserrer cette borne supérieure avec l'information sur ce qui a vraiment
-été utilisé, avec grande confiance puisque nous pouvons /wrapper/ l'étape de build
-pour extraire cette information.
+Avec la plateforme Guix, nous avons donc très facilement une « upper bound », un
+estimé conservateur du SBOM (en fait immédiatement disponible, modulo des
+questions de formatage et de léger scriptage), mais avec un peu de hacking sur
+les paquets, nous pouvons resserrer cette borne supérieure avec l'information
+sur ce qui a vraiment été utilisé, avec grande confiance puisque nous pouvons
+« wrapper » l'étape de build pour extraire cette information.
 
-En ce qui concerne les travaux sur la même question; des travaux similaires ont
+En ce qui concerne les travaux sur la même question, des travaux similaires ont
 été faits pour Yocto pour les images de systèmes embarqués, et l'idée de suivre
 les chaînes d'inclusion est présente dans la littérature, par exemple en suivant
-les syscalls à l'aide d'ebpf (références à ajouter). D'autre part un système comme
-Ombibor utilise du content adress naming, en hashant tous les inputs, pour avoir
-un SBOM extrèmement fin.
+les syscalls à l'aide d'eBPF[fn:: N. Srinivasan, N. Naveen et N. Naveen, « Bomfather: An eBPF-based Kernel-level Monitoring Framework for Accurate Identification of Unknown, Unused, and Dynamically Loaded Dependencies in Modern Software Supply Chains », arXiv:2503.02097, 2025. https://arxiv.org/abs/2503.02097]. D'autre part, un système
+comme OmniBOR utilise du « content-addressed naming », en hachant tous les inputs,
+pour avoir un SBOM extrêmement fin.
 
 Nous commençons par démontrer que nous pouvons facilement
 1) transformer tout un DAG de paquets pour que, lors de la compilation,
@@ -102,13 +144,14 @@ Nous commençons par démontrer que nous pouvons facilement
    quelle partie d'une librairie, mais c'est un détail technique assez facile à ajuster dans le script.
 
 
-* Garder l'information de dépendences
-Un paquet Guix est écrit dans un embedded domain specific language (eDSL)
-basé sur Scheme (concrètement implémentation Guile), ce qui le rend facile à
-lire et à modifier. L'exemple canonique est le paquet pour le logiciel Gnu
-hello.
+* Garder l'information de dépendances
+Un paquet Guix est écrit dans un embedded domain specific language (eDSL) basé
+sur Scheme (concrètement, l'implémentation Guile), ce qui le rend facile à lire
+et à modifier. L'exemple canonique est le paquet pour le logiciel GNU
+Hello.[fn:: Source :
+https://guix.gnu.org/cookbook/en/html_node/A-_0060_0060Hello-World_0027_0027-package.html]
 
-#+begin_src scheme
+#+begin_src scheme -n
 (define-public hello
   (package
     (name "hello")
@@ -130,15 +173,13 @@ command-line arguments, multiple languages, and so on.")
     (license gpl3+)))
 #+end_src
 
-source: https://guix.gnu.org/cookbook/en/html_node/A-_0060_0060Hello-World_0027_0027-package.html
-
-Tout est gérer de façon déclarative, le build-system est choisi comme étant
-gnu-build-system, une liste assez longue est disponible pour d'autre types
-de systèmes (e.g cmake, cargo). L'avantage de ce format de configuration
-est que nous pouvons facilement définir des /variants/. Par exemple
-pour ce projet une première tentative pour récupérer l'information de
-dépendances:
-#+begin_src scheme
+Tout est géré de façon déclarative : le build-system est choisi comme étant
+gnu-build-system, une liste assez longue est disponible pour d'autres types de
+systèmes (e.g. cmake, cargo)[fn:: Source : https://guix.gnu.org/manual/1.5.0/en/html_node/Build-Systems.html].
+L'avantage de ce format de configuration est que
+nous pouvons facilement définir des « variants ». Par exemple, voici pour ce
+projet une première tentative pour récupérer l'information de dépendances :
+#+begin_src scheme -n
 (define-public coreutils-trace
   (package
    (inherit coreutils)
@@ -156,30 +197,161 @@ dépendances:
               (mkdir #$output:trace-headers)
               (setenv "SUNPRO_DEPENDENCIES" #$output:trace-headers)))))))))
 #+end_src
-Les =outputs= sont les artefacts créés lors de la construction du paquet,
-le défaut est =out= qui contient généralement les binaires pour l'exécution
-mais nous avons également =lib= ou encore =doc=. Ici nous rajoutons un output
+
+La première chose à noter est le mot-clé =inherit= : il permet de partir
+facilement sur la base d'un paquet et de le modifier. Il deviendra encore plus
+utile plus tard lorsque nous modifierons les paquets récursivement.  Les
+=outputs= sont les artefacts créés lors de la construction du paquet, par défaut
+il s'agit de =out= qui contient généralement les binaires pour l'exécution mais
+nous avons également =lib= ou encore =doc=. Ici nous rajoutons un output
 =trace-headers=.
 
-Par la suite pour les =arguments= nous utilisons la macro très utilisés dans
+Par la suite, pour les =arguments=, nous utilisons la macro très utilisée dans
 l'écosystème nommée =substitute-keyword-arguments= qui permet de remplacer un
-argument par une version modifiée. Pour la syntaxe la première liste est pour
-matcher un pattern, la deuxième est par quoi le remplacer. Nous mathons sur
+argument par une version modifiée. Pour la syntaxe, la première liste sert à
+matcher un pattern, la deuxième indique par quoi le remplacer. Nous matchons sur
 =#:phases=, l'argument représentant les phases de la build (e.g. unpack,
 configure), le deuxième symbole est l'argument que nous capturons et le
-troisième (=~%standard-phases=) est la valeur par défaut s'il n'était pas présent.
-Nous utilisons la macro modify-phases pour
-essayer de créer le output requis et de mettre la variable d'environnement
-=SUNPRO_DEPENCIES= égale à cette sortie créée. C'est une tentative non
-fructueuse puisque autotools utilise les flags de type =-M= qui prennent
-priorité sur la variable d'environnement (c'est aussi une mauvaise idée pour
-d'autres raisons).
+troisième (=#~%standard-phases=) est la valeur par défaut s'il n'était pas
+présent.  Nous utilisons la macro modify-phases pour essayer de créer l'output
+requis et de mettre la variable d'environnement =SUNPRO_DEPENDENCIES= égale à
+cette sortie créée. C'est une tentative non fructueuse puisqu'Autotools utilise
+les flags de type =-M= qui prennent priorité sur la variable d'environnement
+(c'est aussi une mauvaise idée pour d'autres raisons).
 
-Le symbol =#~= introduit une G-exp, ce qui est du code scheme qui
-dont l'exécution est explicitement marquée comme devant avoir lieu
-lors de la build du paquet. Le symbole =#$= est un unquote spécifique
-aux Gexp (essentiellement une interpolation). L'avantage des Gexp, entre
-autres, qui va au delà des méchanismes de quoting/unquoting en scheme est
-que ses variables telles que =#$output= sont automatiquement rendues
-disponibles (injectées en quelque sorte) dans le code dont l'évaluation
-est bloquée.
+Le symbole =#~= introduit une G-exp, c'est-à-dire du code Scheme dont
+l'exécution est explicitement marquée comme devant avoir lieu lors de la build
+du paquet. Le symbole =#$= est un unquote spécifique aux Gexp (essentiellement
+une interpolation). L'avantage des Gexp, entre autres, qui va au-delà des
+mécanismes de quoting/unquoting en Scheme, est que les variables telles que
+=#$output= sont automatiquement rendues disponibles (injectées en quelque sorte)
+dans le code dont l'évaluation est bloquée.
+
+Pour plus de détails sur les G-exp :
+- Section du manuel de référence il y a la section du manuel de référence: https://guix.gnu.org/manual/1.5.0/en/html_node/G_002dExpressions.html
+- Un blog post officiel : https://guix.gnu.org/eo/blog/2023/dissecting-guix-part-3-g-expressions/
+- Et finalement l'article original de Ludovic Courtes: https://arxiv.org/abs/1709.00833v1
+
+* Modifications en profondeur
+
+En ce qui concerne la manière de modifier les paquets pour conserver l'information sur
+les inclusions de fichiers, il suffisait en fait de remarquer que dans le cas
+d'Autotools l'information sur les dépendances est gardée dans des fichiers
+suffixés =.Po= en syntaxe Make. C'est une fonctionnalité très peu documentée, il
+faudrait donc la valider plus en profondeur, et, dans le cas extrême de
+vigilance, wrapper nous-mêmes tout le gnu-build-system et son Autotools pour
+s'assurer que cette information est exacte.  Toutefois, pour une expérience, nous
+choisissons de faire confiance à cette information et de faire des spot checks
+pour se rassurer.
+
+Un autre point est que nous voulons définir des variants de paquets
+/récursivement/, c'est-à-dire que nous voulons appliquer la transformation à
+tout le DAG de dépendances.  Heureusement, une fonction est déjà disponible dans
+Guix à cet effet.  Définissons ainsi le paquet suivant :
+#+begin_src scheme -n
+(define-public curl-trace-transform
+  ((package-mapping transform cut?) curl))
+#+end_src
+La syntaxe est que l'application de =package-mapping= aux fonctions =transform=
+et =cut?= génère une fonction que nous pouvons ensuite appliquer au paquet, ce
+qui retourne notre nouveau paquet. Lorsque nous le construisons, toutes les
+dépendances sont récursivement modifiées par la fonction =transform=.  De plus,
+la fonction =cut?= détermine si nous devons faire une récursion sur les
+dépendances d'un paquet. Elle nous permet de couper la récursion, ce qui est
+important, car Guix a subi un full source bootstrap[fn::
+https://guix.gnu.org/manual/1.5.0/en/html_node/Full_002dSource-Bootstrap.html]
+et faire la récursion jusqu'au bout nous ferait traverser toute la chaîne de
+compilateurs utilisés pour le bootstrap jusqu'à hex0.
+
+Nous présentons désormais la fonction =transform= utilisée dans ce paquet :
+
+#+attr_latex: :options basicstyle=\ttfamily\scriptsize
+#+begin_src scheme -n
+(define (transform pkg)
+  (let ((get-headers-phase
+         #~(lambda _
+             (mkdir-p #$output:trace-headers)
+             (let* ((dep-dirs
+                     (map (cut string-drop <> 2)
+                          (find-files "." "^\\.deps$" #:directories? #t))))
+               (for-each (cut format #t "~a\n" <>) dep-dirs)
+               (for-each (lambda (dep-dir)
+                           (copy-recursively dep-dir
+                                             (string-append #$output:trace-headers
+                                                            "/"
+                                                            dep-dir)))
+                         dep-dirs)))))
+
+    (if (or
+         (not (eq? gnu-build-system
+                   (package-build-system pkg)))
+         (member pkg (map cadr (%final-inputs)))
+         (let ((implicit-inputs-values
+                (member #:implicit-inputs? (package-arguments pkg))))
+           (and implicit-inputs-values
+                (eq? #f (cadr implicit-inputs-values)))))
+        pkg
+        (package/inherit pkg
+          (name (string-append (package-name pkg) "-trace-transform"))
+          (outputs (cons "trace-headers" (package-outputs pkg)))
+          (arguments
+           (substitute-keyword-arguments arguments
+             ((#:modules modules %default-gnu-modules)
+              `((srfi srfi-26) . ,modules))
+             ((#:tests? _ #f) #f)
+             ((#:phases phases #~%standard-phases)
+              #~(if (not (assoc-ref #$phases 'build))
+                    (cons
+                     `(nodeps-trace . ,(lambda _
+                                         (mkdir-p #$output:trace-headers)
+                                         (call-with-output-file
+                                             (string-append #$output:trace-headers
+                                                            "/"
+                                                            "NODEPS")
+                                           (lambda _ #t))))
+                     #$phases)
+                    (modify-phases #$phases
+                      (add-after 'build 'get-headers #$get-headers-phase))))))))))
+#+end_src
+
+Fondamentalement, il est assez simple, modulo quelques subtilités.  La partie qui
+fait le véritable travail est la Gexp let-bindée à =get-headers-phase= au début
+de la fonction. Cette dernière crée le répertoire de sortie où mettre les
+fichiers de dépendances, puis copie tous ces derniers (les répertoires qui sont
+nommés =.deps=) dans cette sortie. La fonction =cut= provient de SRFI-26 et est
+utilisée pour remplacer le currying que nous avons chez d'autres langages
+fonctionnels (au lieu d'enrober une fonction dans un lambda, nous la passons à
+cut qui utilise =<>= comme marqueur de l'endroit où placer les arguments supplémentaires).
+À la ligne 16, nous avons un if, qui est là pour deux raisons.
+
+Premièrement, le prédicat =cut?= empêche la récursion de continuer plus bas pour
+un paquet pour lequel il est vrai, mais ce mécanisme n'empêche pas de
+transformer le paquet sur lequel il est évalué. Nous pouvons donc retourner le
+paquet inchangé (première branche du if) si ce dernier est "trop profond". Les
+conditions sont que le paquet ne fait pas partie de la valeur du paramètre
+=%final-inputs= (paramètre qui contient la fin du source bootstrap pour le build
+system de base : gcc, GNU coreutils, etc.). Il vérifie aussi que la valeur
+explicite =#f= n'a pas été assignée à =#:implicit-inputs?=, ce qui est un
+hack proposé par un LLM car il y a un "leak" de final-inputs, certains paquets
+sont capables de référencer plus bas dans la chaîne sans être dans
+=%final-inputs=. Ce hack n'est pas documenté et est à vérifier plus en profondeur dans le code source
+de Guix.
+
+Deuxièmement, notre technique ne s'applique pas à tous les paquets, seulement
+ceux qui utilisent le gnu-build-system, nous retournons donc le paquet inchangé
+s'il utilise un système de build différent. Évidemment, la prochaine étape est d'ajouter
+d'autres systèmes de build dans notre mécanique. Pour l'instant, mentionnons que si nous
+échouons à récupérer de l'information de build, nous pouvons toujours « fallback » sur
+les informations brutes de Guix pour le SBOM, qui constituent une borne supérieure des dépendances
+/garantie/.
+
+Finalement, si la phase =build= n'est pas présente dans le paquet, ce que nous
+testons à la ligne 34, nous injectons quand même une nouvelle phase
+(=nodeps-trace=) qui ne sert qu'à créer la sortie =trace-headers= ; puisqu'elle
+est déclarée dans le paquet, nous sommes obligés de la créer systématiquement.
+
+* Script Guile pour récupérer l'information disponible
+
+# Local Variables:
+# org-latex-src-block-backend: listings
+# End:
