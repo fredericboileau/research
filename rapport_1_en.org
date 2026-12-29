@@ -1,0 +1,382 @@
+# -*- org-latex-src-block-backend: engraved; org-latex-engraved-theme: modus-operandi -*-
+#+title: Preliminary report: Using Guix to generate SBOMs
+#+author: Frederic Boileau
+#+options: toc:nil
+#+latex_header: % arXiv-preprint title block: title between rules, author block, abstract below
+#+latex_header: % fill in \affil{...} and \email{...} below (leave empty to hide the line)
+#+latex_header: \makeatletter\def\@affil{}\def\@email{}\newcommand{\affil}[1]{\def\@affil{#1}}\newcommand{\email}[1]{\def\@email{#1}}
+#+latex_header: \renewcommand{\maketitle}{\begin{center}\rule{\linewidth}{2pt}\par\vspace{0.7em}{\Large\bfseries\@title\par}\vspace{0.5em}\rule{\linewidth}{0.6pt}\par\vspace{1.4em}{\bfseries\@author\par}\ifx\@affil\@empty\else\vspace{0.2em}{\small\@affil\par}\fi\ifx\@email\@empty\else{\small\texttt{\@email}\par}\fi\vspace{0.4em}{\small\@date\par}\end{center}\vspace{0.6em}}\makeatother
+#+latex_header: \affil{}
+#+latex_header: \email{}
+#+latex_header: \usepackage[margin=2.5cm]{geometry}
+#+latex_header: \usepackage{etoolbox}
+#+latex_header: % every section after the first starts on a new page
+#+latex_header: \pretocmd{\section}{\ifnum\value{section}>0 \clearpage\fi}{}{}
+#+latex_header: \usepackage{xurl}
+#+latex_header: % keep every code block on one page: wrap it in a minipage
+#+latex_header: \BeforeBeginEnvironment{Code}{\par\noindent\begin{minipage}{\linewidth}}
+#+latex_header: \AfterEndEnvironment{Code}{\end{minipage}\par\medskip}
+
+
+
+#+begin_abstract
+The European Cyber Resilience Act makes SBOMs mandatory for many software
+products, but for C/C++ projects whose dependencies come from the system package
+manager, it is hard to know exactly which code was included. We propose to use
+Guix: its isolated and fully declared builds make it possible to generate an
+SBOM that serves as a conservative upper bound on the dependencies. Moreover,
+Guix provides a package scripting mechanism that makes it easy to modify a
+package and its dependencies. We propose to use this mechanism to extract
+compilation information that first lets us try to tighten the upper bound that
+the system gives by default on the set of dependencies of a package. Second, we
+can also use the information coming from instrumenting package builds to
+determine which files of the dependencies were compiled into the final
+executable or library. This would let us add VEX information on the
+vulnerabilities reported at the package level, depending on whether the
+problematic file (retrievable through the OSV database) was included or not.
+
+@@latex:\smallskip\noindent\textbf{Keywords:}@@ SBOM, Guix, C/C++,
+reproducibility, provenance, VEX
+#+end_abstract
+
+* Introduction
+To know whether our software is secure, we must know what it is made of.
+Including an SBOM is now required for many software projects by the European
+Union's Cyber Resilience Act. For an SBOM to be reliable, it must be as accurate
+and complete as possible, and conservative: it is better to include unused
+dependencies than the opposite.
+
+The situation in some ecosystems such as Rust and Go gives reason for optimism.
+Rust's standard tool is Cargo; with it, all dependencies are fetched from source
+and one can generate a Cargo.lock file that records the exact revision as a SHA.
+The situation is similar for Go.
+
+The situation for C and C++ is more complex. These languages never saw a
+standard package manager emerge. Libraries are most often either distributed by
+including the source code directly (vendored copy) in the git repository (often
+as git submodules), or managed by the system package manager. Both cases are
+problematic for different reasons. With submodules, we are reduced to managing
+dependencies by hand (and hence their inventory as well); in the second case, we
+are in a situation that is hard to inventory and whose final product is not
+reproducible (the reproducibility situation is not hopeless, even for /binary/
+distributions, as we will see later). In a system like Arch Linux, packages are
+created from a PKGBUILD file, a recipe written in a format readable by bash.
+Dependencies are given by the names of the corresponding packages. To use a
+C/C++ library, one adds an include in the source code, links dynamically, and
+the loader does the resolution after installation. This causes problems for the
+SBOM. First, some libraries are header-only, especially often in C++, and are
+therefore silent. Second, resolving the exact version of the code included in
+the project is difficult. The package database is constantly moving (a
+dependency can be bumped without affecting the package that includes it), and
+/specifying exactly which code we linked against is very difficult/. We have to
+walk up the dependency tree through the .BUILDINFO files[fn::
+https://man.archlinux.org/man/BUILDINFO.5] to find out which components were
+present when each package in the dependency DAG was built. We note that this
+problem spreads to every system that uses C/C++ libraries. For example, cgo for
+Go, or Python wheels, which can include native extensions in C (or Fortran,
+Rust, etc.) that are not covered by the inventory information (work is under way
+on this[fn:: PEP 770: https://peps.python.org/pep-0770/]).
+
+We present Guix as an ideal platform for creating packages accompanied by a
+faithful SBOM, and propose to investigate ways of using this platform to make
+these SBOMs as useful as possible. The advantages of Guix are the following:
+
+- The distribution is source-based (like Gentoo, Void, or the ports in the
+  FreeBSD world). This means that every system has information about all the
+  source code potentially included in the tree.
+- Guix is oriented towards reproducibility, and everything available to a
+  package is recorded explicitly (runtime and build-time dependencies), with a
+  guarantee. Every package is built in an isolated environment (sandbox) without
+  network access, where all dependencies are explicitly recorded. This gives us
+  a /conservative/ dependency DAG (an upper bound) for free. Reproducibility is
+  easy to confuse with provenance information; our argument is essentially that
+  /all the reproducibility machinery gives us an environment that greatly helps
+  in producing exhaustive and precise inventory information./ Other
+  distributions can get closer to this state of affairs (for example by
+  systematically building packages in chroots and using files such as .BUILDINFO
+  in Arch Linux), but it is an add-on rather than a founding principle of these
+  distributions, with guarantees that seem weaker.
+- Guix is hackable: we can apply /package transformations/ (including to their
+  dependencies) that let us collect information relevant to SBOMs.
+- Guix has a time-travel feature that lets us move through time for /all
+  packages/ (the whole system, in fact). This lets us take a version of the
+  packages at exactly the moment a CVE was introduced, to examine how it
+  propagated and was resolved. With an up-to-date system (a moving target), it
+  would be harder to observe the CVEs whose repercussions we want to examine.
+
+What we do as a first outline of using the Guix platform to get good
+information for building a useful SBOM is to /keep the information about which
+source files are included when compiling a project written in C/C++/. With the
+Guix platform we thus get an upper bound very easily, a conservative estimate of
+the SBOM (in fact immediately available, modulo formatting and light
+scripting), but with a bit of hacking on the packages we can tighten this upper
+bound with information about what was actually used, with high confidence since
+we can wrap the build step to extract this information.
+
+We start by showing that we can easily transform a whole DAG of packages so
+that, during compilation, the dependency information generated by the autotools
+suite is kept. This is a proof of concept of package transformation and an
+introduction to this kind of programming for the author.
+
+We note that a logical first step would have been to produce an SBOM in a
+standard format (e.g. CycloneDX) from Guix's rich information. However, this is
+work already under way in the Nix ecosystem, and it should be easy after
+experimenting with the Guile Scheme scripting that walks the store, which we
+examine in a later section of this document.
+
+
+* Keeping the dependency information
+A Guix package is written in an embedded domain-specific language (eDSL) based
+on Scheme (concretely, the Guile implementation), which makes it easy to read
+and modify. The canonical example is the package for GNU Hello.[fn:: Source:
+https://guix.gnu.org/cookbook/en/html_node/A-_0060_0060Hello-World_0027_0027-package.html]
+
+#+begin_src scheme -n
+(define-public hello
+  (package
+    (name "hello")
+    (version "2.10")
+    (source (origin
+              (method url-fetch)
+              (uri (string-append "mirror://gnu/hello/hello-" version
+                                  ".tar.gz"))
+              (sha256
+               (base32
+                "0ssi1wpaf7plaswqqjwigppsg5fyh99vdlb9kzl7c9lng89ndq1i"))))
+    (build-system gnu-build-system)
+    (synopsis "Hello, GNU world: An example GNU package")
+    (description
+     "GNU Hello prints the message \"Hello, world!\" and then exits.  It
+serves as an example of standard GNU coding practices.  As such, it supports
+command-line arguments, multiple languages, and so on.")
+    (home-page "https://www.gnu.org/software/hello/")
+    (license gpl3+)))
+#+end_src
+
+Everything is handled declaratively: the build system is chosen as
+gnu-build-system, and a fairly long list is available for other kinds of systems
+(e.g. cmake, cargo)[fn:: Source:
+https://guix.gnu.org/manual/1.5.0/en/html_node/Build-Systems.html]. The
+advantage of this configuration format is that we can easily define variants.
+For example, here is a first attempt, for this project, at retrieving the
+dependency information:
+#+begin_src scheme -n
+(define-public coreutils-trace
+  (package
+   (inherit coreutils)
+   (name "coreutils-trace")
+   (version "9.1")
+   (outputs (cons "trace-headers" (package-outputs coreutils)))
+   (arguments
+    (substitute-keyword-arguments
+     arguments
+     ((#:tests? _ #f) #f)
+     ((#:phases phases #~%standard-phases)
+      #~(modify-phases #$phases
+          (add-before 'build 'set-tracing
+            (lambda _
+              (mkdir #$output:trace-headers)
+              (setenv "SUNPRO_DEPENDENCIES" #$output:trace-headers)))))))))
+#+end_src
+
+The first thing to note is the =inherit= keyword: it makes it easy to start from
+an existing package and modify it. It will become even more useful later, when
+we modify packages recursively. The =outputs= are the artifacts created when the
+package is built; by default this is =out=, which usually contains the binaries
+for execution, but there are also =lib= or =doc=. Here we add a =trace-headers=
+output.
+
+Next, for the =arguments=, we use the macro =substitute-keyword-arguments=,
+widely used in the ecosystem, which replaces an argument with a modified
+version. As for the syntax, the first list matches a pattern and the second says
+what to replace it with. We match on =#:phases=, the argument that represents
+the build phases (e.g. unpack, configure); the second symbol is the argument we
+capture, and the third (=#~%standard-phases=) is the default value if it was not
+present. We use the modify-phases macro to try to create the required output
+and set the =SUNPRO_DEPENDENCIES= environment variable to that output. This
+attempt fails, because Autotools uses =-M= style flags, which take priority over
+the environment variable (it is also a bad idea for other reasons).
+
+The =#~= symbol introduces a G-exp, that is, Scheme code whose execution is
+explicitly marked as taking place during the package build. The =#$= symbol is
+an unquote specific to G-exps (essentially an interpolation). One advantage of
+G-exps, among others, that goes beyond Scheme's quoting/unquoting mechanisms, is
+that variables such as =#$output= are automatically made available (injected,
+in a sense) into the code whose evaluation is deferred.
+
+For more details on G-exps:
+- The reference manual section: https://guix.gnu.org/manual/1.5.0/en/html_node/G_002dExpressions.html
+- An official blog post: https://guix.gnu.org/blog/2023/dissecting-guix-part-3-g-expressions/
+- And finally Ludovic Courtès's original paper: https://arxiv.org/abs/1709.00833v1
+
+* Deep modifications
+
+As for how to modify packages to keep the information about included files, it
+turned out we only had to notice that with Autotools the dependency information
+is kept in files with a =.Po= suffix, in Make syntax. This feature is very
+poorly documented, so it should be validated more thoroughly and, in the extreme
+case of vigilance, we could wrap the whole gnu-build-system and its Autotools
+ourselves to make sure this information is accurate. For an experiment, however,
+we choose to trust this information and do spot checks for reassurance.
+
+Another point is that we want to define package variants /recursively/, that
+is, we want to apply the transformation to the whole dependency DAG.
+Fortunately, Guix already provides a function for this. Let us therefore define
+the following package:
+#+begin_src scheme -n
+(define-public curl-trace-transform
+  ((package-mapping transform cut?) curl))
+#+end_src
+The syntax is that applying =package-mapping= to the functions =transform= and
+=cut?= produces a function that we can then apply to the package, which returns
+our new package. When we build it, all dependencies are recursively modified by
+the =transform= function. In addition, the =cut?= function decides whether we
+should recurse into a package's dependencies. It lets us cut the recursion,
+which matters because Guix has a full source bootstrap[fn::
+https://guix.gnu.org/manual/1.5.0/en/html_node/Full_002dSource-Bootstrap.html],
+and recursing all the way down would take us through the whole chain of
+compilers used for the bootstrap, down to hex0.
+
+We now present the =transform= function used in this package:
+
+#+attr_latex: :options fontsize=\scriptsize
+#+begin_src scheme -n
+(define (transform pkg)
+  (let ((get-headers-phase
+         #~(lambda _
+             (mkdir-p #$output:trace-headers)
+             (let* ((dep-dirs
+                     (map (cut string-drop <> 2)
+                          (find-files "." "^\\.deps$" #:directories? #t))))
+               (for-each (cut format #t "~a\n" <>) dep-dirs)
+               (for-each (lambda (dep-dir)
+                           (copy-recursively dep-dir
+                                             (string-append #$output:trace-headers
+                                                            "/"
+                                                            dep-dir)))
+                         dep-dirs)))))
+
+    (if (or
+         (not (eq? gnu-build-system
+                   (package-build-system pkg)))
+         (member pkg (map cadr (%final-inputs)))
+         (let ((implicit-inputs-values
+                (member #:implicit-inputs? (package-arguments pkg))))
+           (and implicit-inputs-values
+                (eq? #f (cadr implicit-inputs-values)))))
+        pkg
+        (package/inherit pkg
+          (name (string-append (package-name pkg) "-trace-transform"))
+          (outputs (cons "trace-headers" (package-outputs pkg)))
+          (arguments
+           (substitute-keyword-arguments arguments
+             ((#:modules modules %default-gnu-modules)
+              `((srfi srfi-26) . ,modules))
+             ((#:tests? _ #f) #f)
+             ((#:phases phases #~%standard-phases)
+              #~(if (not (assoc-ref #$phases 'build))
+                    (cons
+                     `(nodeps-trace . ,(lambda _
+                                         (mkdir-p #$output:trace-headers)
+                                         (call-with-output-file
+                                             (string-append #$output:trace-headers
+                                                            "/"
+                                                            "NODEPS")
+                                           (lambda _ #t))))
+                     #$phases)
+                    (modify-phases #$phases
+                      (add-after 'build 'get-headers #$get-headers-phase))))))))))
+#+end_src
+
+Fundamentally it is fairly simple, modulo a few subtleties. The part that does
+the real work is the G-exp let-bound to =get-headers-phase= at the start of the
+function. It creates the output directory for the dependency files, then copies
+all of them (the directories named =.deps=) into that output. The =cut= function
+comes from SRFI-26 and replaces the currying found in other functional languages
+(instead of wrapping a function in a lambda, we pass it to cut, which uses =<>=
+to mark where the extra arguments go). On line 16 there is an if, which is there
+for two reasons.
+
+First, the =cut?= predicate stops the recursion from going further down for a
+package for which it is true, but this mechanism does not prevent the package on
+which it is evaluated from being transformed. We can therefore return the
+package unchanged (first branch of the if) if it is "too deep". The conditions
+are that the package is not part of the value of the =%final-inputs= parameter
+(a parameter that holds the end of the source bootstrap for the base build
+system: gcc, GNU coreutils, etc.). It also checks that the explicit value =#f=
+was not assigned to =#:implicit-inputs?=, which is a hack suggested by an LLM
+because final-inputs "leak": some packages can reference further down the chain
+without being in =%final-inputs=. This hack is undocumented and should be
+checked more thoroughly in the Guix source code.
+
+Second, our technique does not apply to all packages, only to those that use
+gnu-build-system, so we return the package unchanged if it uses a different
+build system. Obviously, the next step is to add other build systems to our
+machinery. For now, let us mention that if we fail to retrieve build
+information, we can always fall back on Guix's raw information for the SBOM,
+which is a /guaranteed/ upper bound on the dependencies.
+
+Finally, if the =build= phase is not present in the package, which we test on
+line 34, we still inject a new phase (=nodeps-trace=) whose only purpose is to
+create the =trace-headers= output; since it is declared in the package, we have
+to create it every time.
+
+To sum up, we apply a package transformation to retrieve compilation
+information useful for inventorying the software components that were used. For
+now we only retrieve the files generated by Autotools; later we will add other
+build systems.
+
+* Motivation at this stage
+
+The approach discussed in the previous section could probably be carried out
+outside Guix, in other source-based distributions, by transforming packages
+systematically (for example with the bash hooks available in Gentoo's Portage,
+which is roughly equivalent to adding phases in Guix). It would however be much
+more fragile (shell hackery) and much less ergonomic. Another objection one could
+raise is that this information could be integrated "natively" into various
+package managers, whether binary or source-based. Our answer is that Guix is
+above all a good platform for hacking on certain questions around BOMs. Although
+a final solution could be implemented in Arch or Debian packages, for example,
+iterative development would be much less ergonomic, especially when adapting to
+the different build systems.
+
+As a first application of this /ease of transforming packages to do build
+tracing/, we can use this information to determine, with the OSV database, which
+lists the commit that introduced a vulnerability, whether a file affected by the
+vulnerability was included in the build. We can then generate VEX information to
+triage the vulnerabilities.
+
+Regarding the packages to sample in a later stage of this work, we have several
+criteria to consider. The package must have enough dependencies to be
+interesting in an empirical comparison of vulnerabilities. On the other hand,
+recompiling a not-too-deep part of its DAG must be relatively cheap. Finally, we
+want to restrict ourselves to standard build systems. These considerations rule
+out investigating a web browser such as Firefox, which is too heavy and has its
+own build system (mach).
+
+We plan to use scientific code as a specimen, since it often has fairly deep
+dependencies. Moreover, given the enthusiasm for AI, it would be wise to
+investigate a package such as llama.cpp, which at first sight has an interesting
+dependency DAG, is already partly unbundled by Guix, and is a good example of a
+package with many numerical-code dependencies. Given the current hype, this kind
+of LLM inference package is likely to become an attractive target for attackers,
+and auditing them exhaustively and systematically is of great importance.
+
+* Guile script to retrieve the available information
+
+#+begin_comment
+To motivate further work, we make the following remarks: inspecting at the
+package level is a very coarse granularity (it tells us nothing about where this
+code is used), and it requires maintaining a vulnerability database /per
+distribution/. Ideally, we would like to derive vulnerability information from
+what we include upstream, combined with information about patches (the latter
+would obviously be specific to each distribution, since they are the ones
+distributing the patches). A recent improvement we could build on is OSV[fn::
+https://osv.dev/], which defines a new format for distributing information about
+open-source vulnerabilities, in some cases as a range of commits. The overall
+point is that there is a tension between managing this information at the
+package level and at the level of the code itself. We therefore want to sample a
+few packages and compare the vulnerability information we can extract with the
+tools currently available (and consider which future tools could leverage this
+information); it is thus essentially an empirical question.
+#+end_comment
