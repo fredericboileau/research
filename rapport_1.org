@@ -1,3 +1,4 @@
+# -*- org-latex-src-block-backend: engraved; org-latex-engraved-theme: modus-operandi -*-
 #+title: Rapport préliminaire: Utiliser Guix pour la génération de SBOM
 #+author: Frederic Boileau
 #+options: toc:nil
@@ -9,19 +10,13 @@
 #+latex_header: \affil{}
 #+latex_header: \email{}
 #+latex_header: \usepackage[margin=2.5cm]{geometry}
-#+latex_header: \usepackage{xcolor}
-#+latex_header: \usepackage{listings}
 #+latex_header: \usepackage{etoolbox}
 #+latex_header: % every section after the first starts on a new page
 #+latex_header: \pretocmd{\section}{\ifnum\value{section}>0 \clearpage\fi}{}{}
 #+latex_header: \usepackage{xurl}
-#+latex_header: % One Light palette
-#+latex_header: \definecolor{olfg}{HTML}{383A42}\definecolor{olpurple}{HTML}{A626A4}\definecolor{olblue}{HTML}{4078F2}\definecolor{olcyan}{HTML}{0184BC}\definecolor{olorange}{HTML}{C18401}\definecolor{olred}{HTML}{E45649}\definecolor{olgreen}{HTML}{50A14F}\definecolor{olgrey}{HTML}{A0A1A7}\definecolor{olrule}{HTML}{D4D4D8}
-#+latex_header: \lstdefinelanguage{scheme}{morekeywords={define,define-public,define-module,lambda,let,let*,if,or,and,not,cond,match,begin,unless,when,use-modules},morekeywords=[2]{package,origin,inherit,package/inherit,modify-phases,add-before,add-after,substitute-keyword-arguments,package-mapping},morekeywords=[3]{for-each,map,filter-map,cons,list,member,eq?,cadr,assoc-ref,string-append,string-drop,mkdir,mkdir-p,setenv,find-files,copy-recursively,format,cut,call-with-output-file},morekeywords=[4]{\#:phases,\#:modules,\#:tests?,\#:implicit-inputs?,\#:directories?},morekeywords=[5]{\%standard-phases,\%default-gnu-modules,\%final-inputs},sensitive=true,morecomment=[l];,morestring=[b]",alsoletter={-*/?!\#:\%},alsodigit={-}}
-#+latex_header: \lstset{basicstyle=\ttfamily\footnotesize\color{olfg},keywordstyle=\color{olpurple}\bfseries,keywordstyle=[2]\color{olblue}\bfseries,keywordstyle=[3]\color{olcyan},keywordstyle=[4]\color{olorange},keywordstyle=[5]\color{olred},commentstyle=\color{olgrey}\itshape,stringstyle=\color{olgreen},columns=fullflexible,keepspaces=true,upquote=true,showstringspaces=false,backgroundcolor=\color{white},frame=none,xleftmargin=20pt,numberstyle=\tiny\color{olgrey},numbersep=8pt}
 #+latex_header: % keep every code block on one page: wrap it in a minipage
-#+latex_header: \BeforeBeginEnvironment{lstlisting}{\par\noindent\begin{minipage}{\linewidth}}
-#+latex_header: \AfterEndEnvironment{lstlisting}{\end{minipage}\par\medskip}
+#+latex_header: \BeforeBeginEnvironment{Code}{\par\noindent\begin{minipage}{\linewidth}}
+#+latex_header: \AfterEndEnvironment{Code}{\end{minipage}\par\medskip}
 
 
 
@@ -29,12 +24,20 @@
 Le règlement européen sur la cyberrésilience rend les SBOM obligatoires pour de
 nombreux logiciels, mais pour les projets C/C++ dont les dépendances viennent du
 gestionnaire de paquets système, il est difficile de savoir avec exactitude quel
-code a été inclus. Nous proposons d'utiliser Guix, dont les constructions isolées
-et entièrement déclarées donnent gratuitement une borne supérieure conservatrice
-des dépendances, et de resserrer cette borne en conservant, par une
-transformation récursive des paquets, l'information d'inclusion des en-têtes
-produite lors de la compilation. Nous présentons un premier prototype qui
-récupère cette information pour les paquets construits avec Autotools.
+code a été inclus. Nous proposons d'utiliser Guix : les constructions isolées
+et entièrement déclarées donnent l'opportunité de générer un SBOM qui sert de borne supérieure conservatrice
+des dépendances. De plus, le système Guix rend possible une mécanique
+de scripting de paquets qui permet de modifier un paquet et ses dépendances
+aisément. Nous proposons d'utiliser cette mécanique pour extraire de
+l'information de compilation qui nous permet dans un premier temps
+d'essayer de resserer la borne supérieure que le système par défaut donne
+à l'ensemble de dépendances d'un paquet. Dans un second temps nous pouvons
+aussi utilisation les informations venant de l'instrumentation de la construction
+de paquets pour déterminer quels fichiers des dépendances ont été compilés
+dans l'exécutable ou la librairie finale. Celà nous permettrait d'ajouter de
+l'information VEX sur les vulnérabilités reportées au niveau paquet;
+si le fichier problématique (récupérable à travers la base de données OSV)
+a été inclu.
 
 @@latex:\smallskip\noindent\textbf{Mots-clés :}@@ SBOM, Guix, C/C++,
 reproductibilité, provenance, VEX
@@ -94,8 +97,8 @@ Les avantages de Guix sont les suivants :
   les ports dans le monde FreeBSD). Cela veut dire que nous avons l'information
   disponible sur chaque système sur tout le code source potentiellement inclus
   dans l'arbre.
-- Guix est reproductible et donc tout ce qui est disponible au paquet
-  est inscrit explicitement, et c'est garanti.
+- Guix est orienté vers la reproducibilité et; tout ce qui est disponible au paquet
+  est inscrit explicitement (runtime et build time deps), et c'est garanti.
   Tout paquet est construit dans un environnement isolé (sandbox) sans accès
   réseau, où toutes les dépendances sont explicitement inscrites. Cela nous donne
   donc un DAG de dépendances /conservateur/ (« upper bound ») gratuitement. La
@@ -111,17 +114,10 @@ Les avantages de Guix sont les suivants :
   (incluant leurs dépendances) qui nous permettent de collecter des informations
   pertinentes pour les SBOM.
 
-Ce que nous présentons comme première délinéation d'utilisation de la plateforme
+Ce que nous faisons comme première délinéation d'utilisation de la plateforme
 Guix pour avoir de la bonne information pour créer un SBOM utile est de
 /conserver l'information sur l'inclusion de fichiers source lors de la
-compilation d'un projet écrit en C/C++/. Cela nous permet d'avoir plus
-d'information sur quels fichiers utilisent quelle partie d'une librairie, ce qui
-est une information beaucoup plus fine que simplement tous les paquets
-disponibles en tant qu'inputs ou native-inputs lors de l'assemblage du paquet
-(« build »). Cela nous permettrait dans un second temps de générer de
-l'information VEX pour trier les faux positifs : lorsqu'une librairie avec une
-CVE est incluse, sommes-nous réellement affectés ?
-
+compilation d'un projet écrit en C/C++/.
 Avec la plateforme Guix, nous avons donc très facilement une « upper bound », un
 estimé conservateur du SBOM (en fait immédiatement disponible, modulo des
 questions de formatage et de léger scriptage), mais avec un peu de hacking sur
@@ -129,19 +125,11 @@ les paquets, nous pouvons resserrer cette borne supérieure avec l'information
 sur ce qui a vraiment été utilisé, avec grande confiance puisque nous pouvons
 « wrapper » l'étape de build pour extraire cette information.
 
-En ce qui concerne les travaux sur la même question, des travaux similaires ont
-été faits pour Yocto pour les images de systèmes embarqués, et l'idée de suivre
-les chaînes d'inclusion est présente dans la littérature, par exemple en suivant
-les syscalls à l'aide d'eBPF[fn:: N. Srinivasan, N. Naveen et N. Naveen, « Bomfather: An eBPF-based Kernel-level Monitoring Framework for Accurate Identification of Unknown, Unused, and Dynamically Loaded Dependencies in Modern Software Supply Chains », arXiv:2503.02097, 2025. https://arxiv.org/abs/2503.02097]. D'autre part, un système
-comme OmniBOR utilise du « content-addressed naming », en hachant tous les inputs,
-pour avoir un SBOM extrêmement fin.
-
-Nous commençons par démontrer que nous pouvons facilement
-1) transformer tout un DAG de paquets pour que, lors de la compilation,
-   l'information de dépendances générée par la suite autotools soit conservée ;
-2) récupérer cette information pour assembler une table des dépendances.
-   Pour l'instant, nous ne récupérons pas l'information plus fine de quel fichier inclut
-   quelle partie d'une librairie, mais c'est un détail technique assez facile à ajuster dans le script.
+Nous commençons par démontrer que nous pouvons facilement transformer tout un
+DAG de paquets pour que, lors de la compilation, l'information de dépendances
+générée par la suite autotools soit conservée. C'est un proof of concept
+de la transformation de paquet et une introduction à ce genre de programmation
+pour l'auteur.
 
 
 * Garder l'information de dépendances
@@ -228,9 +216,9 @@ mécanismes de quoting/unquoting en Scheme, est que les variables telles que
 dans le code dont l'évaluation est bloquée.
 
 Pour plus de détails sur les G-exp :
-- Section du manuel de référence il y a la section du manuel de référence: https://guix.gnu.org/manual/1.5.0/en/html_node/G_002dExpressions.html
-- Un blog post officiel : https://guix.gnu.org/eo/blog/2023/dissecting-guix-part-3-g-expressions/
-- Et finalement l'article original de Ludovic Courtes: https://arxiv.org/abs/1709.00833v1
+- La section du manuel de référence : https://guix.gnu.org/manual/1.5.0/en/html_node/G_002dExpressions.html
+- Un blog post officiel : https://guix.gnu.org/blog/2023/dissecting-guix-part-3-g-expressions/
+- Et finalement l'article original de Ludovic Courtès : https://arxiv.org/abs/1709.00833v1
 
 * Modifications en profondeur
 
@@ -265,7 +253,7 @@ compilateurs utilisés pour le bootstrap jusqu'à hex0.
 
 Nous présentons désormais la fonction =transform= utilisée dans ce paquet :
 
-#+attr_latex: :options basicstyle=\ttfamily\scriptsize
+#+attr_latex: :options fontsize=\scriptsize
 #+begin_src scheme -n
 (define (transform pkg)
   (let ((get-headers-phase
@@ -331,27 +319,89 @@ paquet inchangé (première branche du if) si ce dernier est "trop profond". Les
 conditions sont que le paquet ne fait pas partie de la valeur du paramètre
 =%final-inputs= (paramètre qui contient la fin du source bootstrap pour le build
 system de base : gcc, GNU coreutils, etc.). Il vérifie aussi que la valeur
-explicite =#f= n'a pas été assignée à =#:implicit-inputs?=, ce qui est un
-hack proposé par un LLM car il y a un "leak" de final-inputs, certains paquets
-sont capables de référencer plus bas dans la chaîne sans être dans
-=%final-inputs=. Ce hack n'est pas documenté et est à vérifier plus en profondeur dans le code source
-de Guix.
+explicite =#f= n'a pas été assignée à =#:implicit-inputs?=, ce qui est un hack
+proposé par un LLM car il y a un "leak" de final-inputs, certains paquets sont
+capables de référencer plus bas dans la chaîne sans être dans =%final-inputs=.
+Ce hack n'est pas documenté et est à vérifier plus en profondeur dans le code
+source de Guix.
 
 Deuxièmement, notre technique ne s'applique pas à tous les paquets, seulement
 ceux qui utilisent le gnu-build-system, nous retournons donc le paquet inchangé
-s'il utilise un système de build différent. Évidemment, la prochaine étape est d'ajouter
-d'autres systèmes de build dans notre mécanique. Pour l'instant, mentionnons que si nous
-échouons à récupérer de l'information de build, nous pouvons toujours « fallback » sur
-les informations brutes de Guix pour le SBOM, qui constituent une borne supérieure des dépendances
-/garantie/.
+s'il utilise un système de build différent. Évidemment, la prochaine étape est
+d'ajouter d'autres systèmes de build dans notre mécanique. Pour l'instant,
+mentionnons que si nous échouons à récupérer de l'information de build, nous
+pouvons toujours « fallback » sur les informations brutes de Guix pour le SBOM,
+qui constituent une borne supérieure des dépendances /garantie/.
 
 Finalement, si la phase =build= n'est pas présente dans le paquet, ce que nous
 testons à la ligne 34, nous injectons quand même une nouvelle phase
 (=nodeps-trace=) qui ne sert qu'à créer la sortie =trace-headers= ; puisqu'elle
 est déclarée dans le paquet, nous sommes obligés de la créer systématiquement.
 
+Pour résumer nous faisons une transformation de paquets pour récupérer des
+informations de compilation utiles à faire l'inventaire des composantes
+logicielles utilisées. Pour l'instant nous ne faisons que récupérer les fichiers
+générés par Autotools, dans un second temps nous ajouterons d'autres systèmes
+de build.
+
+* Motivation à ce stade
+
+La démarche discutée à la section précédente pourrait probablement être
+effectuée en dehors de Guix, dans d'autres distributions de type « source », en
+transformant les paquets systématiquement (par exemple avec des hooks bash
+disponibles dans le système Portage de Gentoo, ce qui est en gros équivalent à
+ajouter des phases dans Guix). Ce serait cependant beaucoup plus fragile
+(« shell hackery ») et beaucoup moins ergonomique. Une autre objection que l'on
+pourrait amener au projet est qu'il serait possible d'intégrer cette information
+« nativement » dans divers gestionnaires de paquets, qu'ils soient binaires ou
+basés sur le source. Nous répondons à cette dernière que Guix est avant tout une
+bonne plateforme pour hacker sur certaines questions entourant les BOM. Bien
+qu'une solution finale soit possible à implémenter dans les paquets Arch ou
+Debian par exemple, le développement itératif serait nettement moins
+ergonomique, surtout lorsqu'il faut s'ajuster aux différents systèmes de build.
+
+Comme première application de cette /facilité de transformer des paquets pour
+faire du build tracing/, nous pouvons utiliser cette information pour déterminer
+avec la base de données OSV, qui liste le commit qui a introduit une vulnérabilité,
+si un fichier affecté par la vulnérabilité a été inclus dans la build. Nous pouvons
+par la suite générer de l'information VEX pour faire le tri des vulnérabilités.
+
+En ce qui concerne les paquets à échantillonner dans une étape ultérieure de
+cette démarche, nous avons plusieurs critères à considérer. Le paquet doit
+comporter assez de dépendances pour être intéressant dans une comparaison
+empirique des vulnérabilités. Par contre, recompiler une partie pas trop
+profonde de son DAG doit être relativement léger. Finalement, nous voulons nous
+restreindre à des systèmes de build standards. Ces considérations éliminent donc
+la possibilité d'investiguer un navigateur internet tel que Firefox, qui est trop
+lourd et a son propre système de build (mach).
+
+Nous prévoyons utiliser comme spécimen du code scientifique, qui a souvent des
+dépendances assez profondes. De plus, avec l'engouement pour l'IA, il serait
+avisé d'investiguer un paquet tel que llama.cpp, qui comporte à première vue un
+DAG de dépendances intéressant, est déjà en partie « unbundled » par Guix et
+donne un bon exemple de paquet avec de nombreuses dépendances de code numérique.
+Avec l'engouement actuel, ce genre de paquets d'inférence de LLM risque de
+devenir une cible attrayante pour les cyberattaquants, et les auditer de manière
+exhaustive et systématique est d'une grande importance.
+
 * Script Guile pour récupérer l'information disponible
 
-# Local Variables:
-# org-latex-src-block-backend: listings
-# End:
+#+begin_comment
+Pour motiver des travaux ultérieurs, nous faisons les commentaires suivants :
+inspecter au niveau du paquet représente une granularité très grossière (cela ne
+nous informe pas sur l'endroit où ce code est utilisé), et cela nécessite
+d'entretenir une base de données de vulnérabilités /par distribution/.
+Idéalement, nous voudrions extraire l'information de vulnérabilité selon ce que
+nous incluons en amont (« upstream »), combinée avec l'information sur les
+patchs (cette dernière serait évidemment propre à chaque distribution, puisque
+ce sont elles qui distribuent les patchs). Une amélioration récente sur laquelle
+nous pourrions nous accoter est celle d'OSV[fn:: https://osv.dev/], qui définit
+un nouveau format pour distribuer de l'information sur les vulnérabilités open
+source, dans certains cas sous forme d'un « range » de commits. Le point global
+est qu'il y a une tension entre gérer cette information au niveau du paquet et
+au niveau du code même. Nous voulons donc échantillonner quelques paquets et
+comparer l'information de vulnérabilités que nous pouvons en extraire avec les
+outils disponibles en ce moment (et envisager quels outils pourraient dans le
+futur « leverage » cette information) ; c'est donc essentiellement une question
+empirique.
+#+end_comment
