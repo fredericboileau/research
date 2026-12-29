@@ -157,19 +157,33 @@ dépendances:
               (mkdir #$output:trace-headers)
               (setenv "SUNPRO_DEPENDENCIES" #$output:trace-headers)))))))))
 #+end_src
-Les outputs sont les artefacts créés lors de la construction du paquet,
+Les =outputs= sont les artefacts créés lors de la construction du paquet,
 le défaut est =out= qui contient généralement les binaires pour l'exécution
 mais nous avons également =lib= ou encore =doc=. Ici nous rajoutons un output
 =trace-headers=.
-Par la suite pour les =arguments= nous utilisons la macro
-très utilisés dans l'écosystème nommée =substitute-keyword-arguments= qui
-permet de remplacer un argument par une version modifiée. Pour la
-syntaxe la première liste est pour matcher un pattern, la deuxième
-est par quoi le remplacer. Nous mathons sur =#:phases=, l'argument
-représentant les phases de la build (e.g. unpack, configure) et nous
-utilisons la macro modify-phases pour essayer de créer le output requis
-et de mettre la variable d'environnement =SUNPRO_DEPENCIES= égale
-à cette sortie créées.
+
+Par la suite pour les =arguments= nous utilisons la macro très utilisés dans
+l'écosystème nommée =substitute-keyword-arguments= qui permet de remplacer un
+argument par une version modifiée. Pour la syntaxe la première liste est pour
+matcher un pattern, la deuxième est par quoi le remplacer. Nous mathons sur
+=#:phases=, l'argument représentant les phases de la build (e.g. unpack,
+configure), le deuxième symbole est l'argument que nous capturons et le
+troisième (=~%standard-phases=) est la valeur par défaut s'il n'était pas présent.
+Nous utilisons la macro modify-phases pour
+essayer de créer le output requis et de mettre la variable d'environnement
+=SUNPRO_DEPENCIES= égale à cette sortie créée. C'est une tentative non
+fructueuse puisque autotools utilise les flags de type =-M= qui prennent
+priorité sur la variable d'environnement (c'est aussi une mauvaise idée pour
+d'autres raisons).
+
+Le symbol =#~= introduit une G-exp, ce qui est du code scheme qui
+dont l'exécution est explicitement marquée comme devant avoir lieu
+lors de la build du paquet. Le symbole =#$= est un unquote spécifique
+aux Gexp (essentiellement une interpolation). L'avantage des Gexp, entre
+autres, qui va au delà des méchanismes de quoting/unquoting en scheme est
+que ses variables telles que =#$output= sont automatiquement rendues
+disponibles (injectées en quelque sorte) dans le code dont l'évaluation
+est bloquée.
 
 
 * PROJ Rapport pour Michel Baudry

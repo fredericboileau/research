@@ -1,0 +1,185 @@
+#+title: Rapport 1
+#+author: Frederic Boileau
+
+
+
+* Introduction
+Pour savoir si notre logiciel est sécuritaire, il est impératif de savoir de quoi
+il est composé. Incorporer un SBOM est maintenant requis pour de nombreux
+projets logiciels par l'acte de cyber résilience de l'Union européenne. Or, pour
+qu'un SBOM soit fiable, il faut qu'il soit aussi exact et complet que possible,
+et conservateur : il vaut mieux inclure des dépendances non utilisées que le
+contraire.
+
+La situation dans certains écosystèmes tels que Rust et Go peut nous laisser
+optimistes. L'outil de base de Rust est Cargo ; avec celui-ci, toutes les
+dépendances sont récupérées à la source et on peut générer un fichier Cargo.lock
+qui comprend la révision exacte sous forme de SHA. La situation est comparable
+pour Go.
+
+La situation pour les langages C et C++ est plus complexe. Ces derniers n'ont jamais
+vu apparaître de gestionnaire de paquets standard. Les librairies sont le plus
+souvent soit distribuées en incluant le code source directement (vendored copy)
+dans le dépôt git (souvent sous forme de sous-modules git), soit gérées
+par le gestionnaire de paquets système. Les deux cas sont problématiques pour différentes
+raisons. Dans le cas des sous-modules, nous sommes réduits à gérer manuellement les
+dépendances (et donc aussi leur inventaire) ; dans le deuxième, nous sommes
+dans une situation difficile à inventorier et dont le produit final est d'ailleurs
+non reproductible (la situation de la reproductibilité n'est pas sans espoir, même
+pour les distributions *binaires*, comme nous le verrons plus loin). Dans
+un système comme Arch Linux, les paquets sont créés par un fichier PKGBUILD qui
+est une recette écrite dans un format lisible par bash. Les dépendances sont indiquées
+par le nom des paquets correspondants. Pour utiliser une librairie C/C++, on fait
+un include dans le code source, on fait le linking de manière dynamique et le loader
+fait la résolution après l'installation. Cela pose des problèmes pour le SBOM.
+Premièrement, certaines librairies sont /headers only/, particulièrement souvent
+en C++, et sont donc silencieuses. Deuxièmement, résoudre la version exacte du code
+inclus dans le projet est difficile. La base de données de paquets est en mouvement
+constant (la dépendance peut être /bumpée/ sans affecter le paquet qui l'inclut),
+et *spécifier avec exactitude le code auquel nous avons linké est très difficile*.
+Nous devons remonter l'arbre de dépendances en accédant aux fichiers .BUILDINFO
+(https://man.archlinux.org/man/BUILDINFO.5) pour avoir de l'information sur les
+composantes qui étaient incluses lors de la construction de chaque paquet dans le
+DAG de dépendances. Nous notons que ce problème est contagieux à tout système
+utilise des librairies C/Cpp. Par exemple cgo pour Go ou encore les wheels
+python qui peuvent inclure des extensions C natives (ou Fortran, Rust) etc qui
+ne sont pas couvertes par l'information d'inventaire (du travail est en cours à
+ce sujet: https://peps.python.org/pep-0770/)
+
+Nous présentons Guix comme une plateforme idéale pour créer des paquets
+accompagnés d'un SBOM fidèle et proposons d'investiguer les manières
+d'utiliser cette plateforme pour que ces SBOM soient aussi utiles que possible.
+Les avantages de Guix sont les suivants :
+
+- La distribution est basée sur le code source (comme Gentoo, Void, ou encore
+  les ports dans le monde FreeBSD). Cela veut dire que nous avons l'information
+  disponible sur chaque système sur tout le code source potentiellement inclus
+  dans l'arbre.
+- Guix est reproductible et explicite sur tout ce qui est inclus dans un paquet.
+  Tout paquet est construit dans un environnement isolé (sandbox) sans accès
+  réseau, où toutes les dépendances sont explicitement inscrites. Cela nous donne
+  donc un DAG de dépendances *conservateur* (/upper bound/) gratuitement. La
+  reproductibilité est facile à confondre avec l'information de provenance ;
+  notre argument est essentiellement que *toute la machinerie de
+  reproductibilité nous donne un environnement. Par exemple, les patchs
+  que les distributions appliquent souvent au code source d'amont sont tous
+  inventoriés de manière explicite et facilement accessibles dans le /store/ Guix.
+  où avoir une bonne information de provenance est beaucoup plus aisé*
+- Guix est hackable : nous pouvons effectuer des *transformations de paquets*
+  (incluant leurs dépendances) qui nous permettent de collecter des informations
+  pertinentes pour les SBOM.
+
+Ce que nous présentons comme première délinéation d'utilisation de la plateforme
+Guix pour avoir de la bonne information pour créer un SBOM utile est de
+*conserver l'information sur l'inclusion de fichiers source lors de la
+compilation d'un projet écrit en C/C++*. Cela nous permet d'avoir plus d'information
+sur quels fichiers utilisent quelle partie d'une librairie, ce qui est une
+information beaucoup plus fine que simplement tous les paquets disponibles en
+tant qu'inputs ou native-inputs lors de l'assemblage du paquet (/build/). Cela
+nous permettrait dans un second temps de générer de l'information VEX pour trier
+les faux positifs : lorsqu'une librairie avec une CVE est incluse, sommes-nous
+réellement affectés ?
+
+Avec la plateforme Guix, nous avons donc très facilement une /upper bound/, un estimé
+conservateur du SBOM (en fait immédiatement disponible, modulo des questions de formatage
+et de léger scriptage), mais avec un peu de hacking sur les paquets, nous pouvons
+resserrer cette borne supérieure avec l'information sur ce qui a vraiment
+été utilisé, avec grande confiance puisque nous pouvons /wrapper/ l'étape de build
+pour extraire cette information.
+
+En ce qui concerne les travaux sur la même question; des travaux similaires ont
+été faits pour Yocto pour les images de systèmes embarqués, et l'idée de suivre
+les chaînes d'inclusion est présente dans la littérature, par exemple en suivant
+les syscalls à l'aide d'ebpf (références à ajouter). D'autre part un système comme
+Ombibor utilise du content adress naming, en hashant tous les inputs, pour avoir
+un SBOM extrèmement fin.
+
+Nous commençons par démontrer que nous pouvons facilement
+1) transformer tout un DAG de paquets pour que, lors de la compilation,
+   l'information de dépendances générée par la suite autotools soit conservée ;
+2) récupérer cette information pour assembler une table des dépendances.
+   Pour l'instant, nous ne récupérons pas l'information plus fine de quel fichier inclut
+   quelle partie d'une librairie, mais c'est un détail technique assez facile à ajuster dans le script.
+
+
+* Garder l'information de dépendences
+Un paquet Guix est écrit dans un embedded domain specific language (eDSL)
+basé sur Scheme (concrètement implémentation Guile), ce qui le rend facile à
+lire et à modifier. L'exemple canonique est le paquet pour le logiciel Gnu
+hello.
+
+#+begin_src scheme
+(define-public hello
+  (package
+    (name "hello")
+    (version "2.10")
+    (source (origin
+              (method url-fetch)
+              (uri (string-append "mirror://gnu/hello/hello-" version
+                                  ".tar.gz"))
+              (sha256
+               (base32
+                "0ssi1wpaf7plaswqqjwigppsg5fyh99vdlb9kzl7c9lng89ndq1i"))))
+    (build-system gnu-build-system)
+    (synopsis "Hello, GNU world: An example GNU package")
+    (description
+     "GNU Hello prints the message \"Hello, world!\" and then exits.  It
+serves as an example of standard GNU coding practices.  As such, it supports
+command-line arguments, multiple languages, and so on.")
+    (home-page "https://www.gnu.org/software/hello/")
+    (license gpl3+)))
+#+end_src
+
+source: https://guix.gnu.org/cookbook/en/html_node/A-_0060_0060Hello-World_0027_0027-package.html
+
+Tout est gérer de façon déclarative, le build-system est choisi comme étant
+gnu-build-system, une liste assez longue est disponible pour d'autre types
+de systèmes (e.g cmake, cargo). L'avantage de ce format de configuration
+est que nous pouvons facilement définir des /variants/. Par exemple
+pour ce projet une première tentative pour récupérer l'information de
+dépendances:
+#+begin_src scheme
+(define-public coreutils-trace
+  (package
+   (inherit coreutils)
+   (name "coreutils-trace")
+   (version "9.1")
+   (outputs (cons "trace-headers" (package-outputs coreutils)))
+   (arguments
+    (substitute-keyword-arguments
+     arguments
+     ((#:tests? _ #f) #f)
+     ((#:phases phases #~%standard-phases)
+      #~(modify-phases #$phases
+          (add-before 'build 'set-tracing
+            (lambda _
+              (mkdir #$output:trace-headers)
+              (setenv "SUNPRO_DEPENDENCIES" #$output:trace-headers)))))))))
+#+end_src
+Les =outputs= sont les artefacts créés lors de la construction du paquet,
+le défaut est =out= qui contient généralement les binaires pour l'exécution
+mais nous avons également =lib= ou encore =doc=. Ici nous rajoutons un output
+=trace-headers=.
+
+Par la suite pour les =arguments= nous utilisons la macro très utilisés dans
+l'écosystème nommée =substitute-keyword-arguments= qui permet de remplacer un
+argument par une version modifiée. Pour la syntaxe la première liste est pour
+matcher un pattern, la deuxième est par quoi le remplacer. Nous mathons sur
+=#:phases=, l'argument représentant les phases de la build (e.g. unpack,
+configure), le deuxième symbole est l'argument que nous capturons et le
+troisième (=~%standard-phases=) est la valeur par défaut s'il n'était pas présent.
+Nous utilisons la macro modify-phases pour
+essayer de créer le output requis et de mettre la variable d'environnement
+=SUNPRO_DEPENCIES= égale à cette sortie créée. C'est une tentative non
+fructueuse puisque autotools utilise les flags de type =-M= qui prennent
+priorité sur la variable d'environnement (c'est aussi une mauvaise idée pour
+d'autres raisons).
+
+Le symbol =#~= introduit une G-exp, ce qui est du code scheme qui
+dont l'exécution est explicitement marquée comme devant avoir lieu
+lors de la build du paquet. Le symbole =#$= est un unquote spécifique
+aux Gexp (essentiellement une interpolation). L'avantage des Gexp, entre
+autres, qui va au delà des méchanismes de quoting/unquoting en scheme est
+que ses variables telles que =#$output= sont automatiquement rendues
+disponibles (injectées en quelque sorte) dans le code dont l'évaluation
+est bloquée.
